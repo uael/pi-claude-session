@@ -31,11 +31,9 @@ import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent"
 import {
 	type Block,
 	Claude,
-	claudeName,
 	type Line,
 	type Spec,
 	type ToolResult,
-	toolName,
 	type Turn,
 	writeSession,
 } from "./claude.ts";
@@ -77,6 +75,10 @@ interface Session {
 
 const sessions = new Map<string, Session>();
 
+/** What claude told the model for each call that it refused, such as one of a tool that it does not know or with an
+ * input that is no JSON. Pi runs none of them. */
+const refused = new Map<string, string>();
+
 const digest = (text: string) => createHash("sha256").update(text).digest("base64url");
 
 /** A message as what it says, so that two transcripts that say the same agree. */
@@ -87,7 +89,7 @@ function meaning(message: Message): unknown {
 	const blocks = content.flatMap((block): unknown[] => {
 		if (block.type === "text") return [block.text];
 		if (block.type === "image") return [digest(block.data)];
-		if (block.type === "toolCall") return [[block.id, block.name, block.arguments]];
+		if (block.type === "toolCall") return [[block.name, block.id, block.arguments]];
 		return [];
 	});
 	return message.role === "toolResult"
@@ -204,7 +206,7 @@ function turns(messages: Message[], model: string): Turn[] {
 			const id = safe(block.id);
 			if (!answered.has(block.id))
 				open.push({ type: "tool_result", tool_use_id: id, content: "No result.", is_error: true });
-			return [{ type: "tool_use", id, name: claudeName(block.name), input: block.arguments }];
+			return [{ type: "tool_use", id, name: block.name, input: block.arguments }];
 		});
 		return [{ role: "assistant", content }, { role: "user", content: open }];
 	});
@@ -259,16 +261,22 @@ async function send(
 		const others = delta.filter((message) => message.role !== "toolResult");
 		const answered = live.pending.every((call) => results.some((one) => one.toolCallId === call));
 		if (results.length === live.pending.length && answered && others.every((one) => one.role !== "assistant")) {
-			if (live.pending.length) {
+			const called = results.filter((one) => !refused.has(one.toolCallId));
+			if (called.length) {
 				const steered = others.filter((one) => one.role === "user").flatMap(said);
 				if (steered.length) await live.claude.steer(steered);
 				// A change of the system prompt that came with the results goes with the last of them.
 				const extra = others.filter((one) => one.role === "system").flatMap(said);
-				results.forEach((one, i) =>
-					live.claude.resolve(one.toolCallId, result(one, i === results.length - 1 ? extra : [])),
+				called.forEach((one, i) =>
+					live.claude.resolve(one.toolCallId, result(one, i === called.length - 1 ? extra : [])),
 				);
-			} else live.claude.send(delta.flatMap(said));
-			return live;
+			} else if (!results.length) live.claude.send(delta.flatMap(said));
+			if (called.length || !results.length || !others.length) return live;
+			// Claude waited for nothing after its refusals, and replies without these messages: a new process resumes
+			// from the refusals.
+			const length = live.length + results.length;
+			const place = { session: live.claude.session, at: live.claude.took };
+			await keep(id, session, { length, hash: hashes[length - 1], ...place, inside: true });
 		}
 	}
 	stop(session);
@@ -288,8 +296,9 @@ async function send(
 	return (session.live = { claude, key, length: 0, hash: "", pending: [] });
 }
 
-/** Read one reply of claude into `output`. It gives the id of the session and of the reply, and tells `heard` the
- * place of the last tool result that claude took before it. */
+/** Read one reply of claude into `output`. A reply with tool calls ends once claude called or refused each of them: Pi
+ * runs what claude called, and nothing else. It gives the place of the reply, and tells `heard` the place of the last
+ * tool result that claude took before it. */
 async function receive(
 	claude: Claude,
 	model: Model<any>,
@@ -298,23 +307,46 @@ async function receive(
 	options: SimpleStreamOptions | undefined,
 	heard: (place: { session: string; at: string }) => Promise<void>,
 ): Promise<{ session: string; at: string }> {
-	let session = "";
-	let took = "";
 	let at = "";
+	let took = "";
+	/** The input so far of each tool call that claude still writes. */
 	const json = new Map<number, string>();
+	const called = new Set<string>();
+	const calls = () => output.content.filter((block) => block?.type === "toolCall");
+	let stopped = false;
 	// The blocks of the current message of claude start at this index of the reply.
 	let base = 0;
 	for (;;) {
+		if (stopped && calls().every((call) => called.has(call.id) || refused.has(call.id))) {
+			output.stopReason = "toolUse";
+			return { session: claude.session, at };
+		}
 		const line: Line = await claude.next();
-		if (line.session_id) session = line.session_id;
 		if (line.type === "exit") throw new Error(line.error);
 		if (line.type === "assistant") at = line.uuid;
-		if (line.type === "user") took = line.uuid;
+		if (line.type === "call") {
+			const call = calls().find((one) => one.id === line.id);
+			if (!call) throw new Error(`Claude called ${line.name} outside of its reply.`);
+			// Claude may have repaired what the model wrote.
+			Object.assign(call, { name: line.name, arguments: line.arguments });
+			called.add(call.id);
+		}
+		if (line.type === "user") {
+			took = line.uuid;
+			for (const { type, tool_use_id: id, content } of line.message.content)
+				if (type === "tool_result" && calls().some((call) => call.id === id) && !called.has(id))
+					refused.set(id, typeof content === "string" ? content : contentText(content));
+		}
 		if (line.type === "rate_limit_event" && line.rate_limit_info.isUsingOverage)
 			throw new Error("Claude charged this reply to usage credits instead of the plan, so Pi stopped.");
 		if (line.type === "result") {
-			if (line.is_error) throw new Error(line.result || line.errors?.join("; ") || line.subtype);
-			return { session, at };
+			if (line.is_error) {
+				const why = line.result || line.errors?.join("; ") || line.subtype;
+				// Pi tries again only after an error whose words it knows.
+				throw new Error(/connection .*lost/i.test(why) ? `Connection lost. ${why}` : why);
+			}
+			if (calls().length) throw new Error("Claude ended its turn without an answer to its tool calls.");
+			return { session: claude.session, at };
 		}
 		if (line.type !== "stream_event") continue;
 		const event = line.event;
@@ -324,7 +356,7 @@ async function receive(
 			const into = output.usage;
 			// A reply may take several messages of claude: each gives its input once and its output as it grows.
 			if (event.type === "message_start") {
-				if (took) await heard({ session, at: took });
+				if (took) await heard({ session: claude.session, at: took });
 				took = "";
 				base = output.content.length;
 				into.input += usage.input_tokens ?? 0;
@@ -342,8 +374,11 @@ async function receive(
 			continue;
 		}
 		if (event.type === "message_stop") {
-			// Claude now waits for Pi's results. Any other end waits for the result of the turn.
-			if (output.stopReason === "toolUse") return { session, at };
+			// Claude drops a call that a lost connection cut, and runs those before it. A reply with no call waits for
+			// the result of the turn.
+			output.content = output.content.filter((_, i) => !json.has(i));
+			json.clear();
+			stopped = calls().length > 0;
 			continue;
 		}
 		const index = base + event.index;
@@ -361,7 +396,7 @@ async function receive(
 				};
 				stream.push({ type: "thinking_start", contentIndex: index, partial: output });
 			} else if (block.type === "tool_use") {
-				output.content[index] = { type: "toolCall", id: block.id, name: toolName(block.name), arguments: {} };
+				output.content[index] = { type: "toolCall", id: block.id, name: block.name, arguments: {} };
 				json.set(index, "");
 				stream.push({ type: "toolcall_start", contentIndex: index, partial: output });
 			}
@@ -390,7 +425,10 @@ async function receive(
 				stream.push({ type: "text_end", contentIndex: index, content: block.text, partial: output });
 			else if (block.type === "thinking")
 				stream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: output });
-			else stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
+			else {
+				json.delete(index);
+				stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
+			}
 		}
 	}
 }
@@ -554,6 +592,10 @@ export default function (pi: ExtensionAPI) {
 			// Pi then makes its own summary, which costs more.
 			ctx.ui.notify(`The summary from the session failed: ${error instanceof Error ? error.message : error}`, "warning");
 		}
+	});
+	pi.on("tool_call", async (event) => {
+		const reason = refused.get(event.toolCallId);
+		return reason === undefined ? undefined : { block: true, reason };
 	});
 	pi.on("session_start", async (_event, ctx) => {
 		const { id, parentSession } = ctx.sessionManager.getHeader() ?? {};

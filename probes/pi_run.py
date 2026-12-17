@@ -17,7 +17,8 @@ def pi(args, provider, cwd):
     env = {k: os.environ[k] for k in ("HOME", "USER", "PATH", "TERM", "PI_CACHE_RETENTION") if k in os.environ}
     command = ["pi", "--mode", "json", "-p", "--model", f"{provider}/claude-haiku-4-5"]
     if provider == "claude-session":
-        command += ["-e", HERE]
+        # Without --no-extensions, an installed version of the extension runs instead of this one.
+        command += ["--no-extensions", "-e", HERE]
     run = subprocess.run([*command, *args], env=env, cwd=cwd, capture_output=True, text=True, timeout=300,
                          stdin=subprocess.DEVNULL)
     rows = []

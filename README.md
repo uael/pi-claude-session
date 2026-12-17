@@ -2,7 +2,7 @@
 
 Claude in [Pi](https://pi.dev) on the Claude subscription of this machine, with as few tokens as possible.
 
-Each Pi session holds one `claude` process in JSON mode (`claude -p --input-format stream-json`). The process keeps the conversation, and each turn sends it only what is new. Pi's prompt replaces Claude Code's prompt, Claude Code's own tools are off, and Pi's tools reach the model through a private MCP server on `127.0.0.1`. The extension runs the unmodified `claude` binary with its own login and its own request label.
+Each Pi session holds one `claude` process in JSON mode (`claude -p --input-format stream-json`). The process keeps the conversation, and each turn sends it only what is new. Pi's prompt replaces Claude Code's prompt, Claude Code's own tools are off, and Pi's tools reach the model under their own names, through an MCP server on the same input and output. The extension runs the unmodified `claude` binary with its own login and its own request label.
 
 ## Use
 
@@ -12,6 +12,8 @@ pi --model claude-session/claude-opus-5-5
 ```
 
 `claude` must be on the `PATH` and signed in.
+
+Pi runs a tool only once `claude` calls it. A call that `claude` refuses, such as one of an unknown tool or with a broken input, runs nothing, and Pi shows the refusal that the model got.
 
 ## What saves tokens
 
@@ -36,6 +38,7 @@ pi --model claude-session/claude-opus-5-5
 | Script | What it shows | Quota |
 | --- | --- | --- |
 | `overhead.py`, `resume.py`, `interrupt.py`, `steer.py`, `hold.py <seconds>` | what `claude` sends, on a fake API | none |
+| `refused.py` | that Pi runs each call that `claude` runs, once, and no other, on a fake API | none |
 | `shape.py`, `baseline.py` | what the extension sends on Opus, also next to plain Claude Code, on a fake API | none |
 | `cache_lifetime.py`, `compaction.py` | the cost of a cache lifetime and of a compaction window on the transcripts of this machine | none |
 | `real.py`, `pi_run.py [provider]`, `scenario.py <provider>` | tokens read, written and sent, with Haiku | a little |

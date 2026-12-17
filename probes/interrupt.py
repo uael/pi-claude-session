@@ -24,12 +24,9 @@ def hang(h, body):
 
 fake._api_post = hang
 
-line = {"type": "user", "message": {"role": "user", "content": "SECOND"}, "client_composed": True}
-one.p.stdin.write(json.dumps(line) + "\n")
-one.p.stdin.flush()
+one.say("SECOND")
 at = None
-for out in one.p.stdout:
-    event = json.loads(out)
+for event in one.events():
     if event.get("type") == "user" and "tool_result" in json.dumps(event.get("message")):
         at = event["uuid"]
         break
