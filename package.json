@@ -1,0 +1,36 @@
+{
+  "name": "pi-claude-session",
+  "version": "0.1.0",
+  "description": "Claude on your subscription in Pi, through one claude process per session in JSON mode.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "claude",
+    "claude-code"
+  ],
+  "license": "Apache-2.0",
+  "author": "Abel Lucas",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/uael/pi-claude-session.git"
+  },
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "check": "tsc -p ."
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@types/node": "^26",
+    "typescript": "^5"
+  }
+}

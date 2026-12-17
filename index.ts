@@ -1,0 +1,562 @@
+/**
+ * The `claude-session` provider of Pi: Claude on the subscription of this machine, through one `claude` process per
+ * Pi session, as `claude.ts` runs it.
+ *
+ * The process holds the conversation, so a turn sends it only what it has not heard. When a turn does not continue
+ * what a live process holds, after a restart of Pi, a branch, another effort or an abort, a new process resumes the
+ * session of claude from the last place that both share, which keeps the cache of everything before it. A history that
+ * claude never held, such as a compacted one, is written as a session for it to resume.
+ */
+
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+	type AssistantMessage,
+	type AssistantMessageEventStream,
+	calculateCost,
+	contentText,
+	createAssistantMessageEventStream,
+	createProvider,
+	getCurrentSystemPrompt,
+	getCurrentTools,
+	type Message,
+	type Model,
+	parseStreamingJson,
+	renderSystemMessageUpdate,
+	type SimpleStreamOptions,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
+import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+	type Block,
+	Claude,
+	claudeName,
+	type Line,
+	type Spec,
+	type ToolResult,
+	toolName,
+	type Turn,
+	writeSession,
+} from "./claude.ts";
+
+const PROVIDER = "claude-session";
+/** A process that no turn used for this long is ended: the next turn resumes its session, cache and all. */
+const IDLE = 10 * 60_000;
+
+/** A place from which a session of claude can be resumed: its line `at` ends the first `length` messages of the
+ * chain, whose hash is `hash`. */
+interface Point {
+	length: number;
+	hash: string;
+	session: string;
+	at: string;
+	/** A tool result inside a turn, kept only until the next point: an interrupted turn resumes from it. */
+	inside?: boolean;
+}
+
+interface Live {
+	claude: Claude;
+	/** The model, effort and tools that the process started with. */
+	key: string;
+	length: number;
+	hash: string;
+	/** The tool calls of its last reply, which wait for their results. */
+	pending: string[];
+	idle?: NodeJS.Timeout;
+}
+
+interface Session {
+	live?: Live;
+	points?: Point[];
+	/** Where the conversation of Pi stands now, for a summary of it. */
+	last?: { point: Point; spec: Spec };
+}
+
+const sessions = new Map<string, Session>();
+
+const digest = (text: string) => createHash("sha256").update(text).digest("base64url");
+
+/** A message as what it says, so that two transcripts that say the same agree. */
+function meaning(message: Message): unknown {
+	if (message.role === "system") return ["system", renderSystemMessageUpdate(message)];
+	const content: Exclude<(typeof message)["content"], string>[number][] =
+		typeof message.content === "string" ? [{ type: "text", text: message.content }] : [...message.content];
+	const blocks = content.flatMap((block): unknown[] => {
+		if (block.type === "text") return [block.text];
+		if (block.type === "image") return [digest(block.data)];
+		if (block.type === "toolCall") return [[block.id, block.name, block.arguments]];
+		return [];
+	});
+	return message.role === "toolResult"
+		? [message.role, message.toolCallId, message.isError, blocks]
+		: [message.role, blocks];
+}
+
+/** The hash of each prefix of the messages. */
+function chain(messages: Message[], from = ""): string[] {
+	let hash = from;
+	return messages.map((message) => (hash = digest(hash + JSON.stringify(meaning(message)))));
+}
+
+/** What each system message tells claude: of a section that changed, only the lines that changed, since Pi gives the
+ * whole section again, such as when an MCP server connects. */
+const updates = new WeakMap<Message, string>();
+
+export function changed(name: string, before: string, after: string): string {
+	const [a, b] = [before.split("\n"), after.split("\n")];
+	let start = 0;
+	while (start < a.length && start < b.length && a[start] === b[start]) start++;
+	let end = 0;
+	while (end < a.length - start && end < b.length - start && a.at(-1 - end) === b.at(-1 - end)) end++;
+	if (start > 0 && start === a.length - end) start--; // an insertion needs the line that it follows
+	const part = (lines: string[]) => lines.slice(start, lines.length - end).join("\n");
+	const text = part(b)
+		? `In the system prompt section "${name}", this text:\n\n${part(a)}\n\nis now:\n\n${part(b)}`
+		: `The system prompt section "${name}" no longer holds this text:\n\n${part(a)}`;
+	const whole = `Updated system prompt section "${name}":\n\n${after}`;
+	return text.length < whole.length ? text : whole;
+}
+
+function readUpdates(messages: readonly Message[]) {
+	const sections: Record<string, string | null> = {};
+	for (const message of messages) {
+		if (message.role !== "system") continue;
+		const parts = [renderSystemMessageUpdate({ ...message, sections: undefined })];
+		for (const [name, value] of Object.entries(message.sections ?? {})) {
+			const before = sections[name];
+			parts.push(
+				before && value
+					? changed(name, before, value)
+					: renderSystemMessageUpdate({ ...message, content: "", sections: { [name]: value } }),
+			);
+			sections[name] = value;
+		}
+		updates.set(message, parts.filter(Boolean).join("\n\n"));
+	}
+}
+
+function said(message: Message): Block[] {
+	if (message.role === "system") {
+		const text = updates.get(message) ?? renderSystemMessageUpdate(message);
+		return text ? [{ type: "text", text }] : [];
+	}
+	if (typeof message.content === "string") return [{ type: "text", text: message.content }];
+	return message.content.flatMap((block): Block[] => {
+		if (block.type === "text") return [{ type: "text", text: block.text }];
+		if (block.type === "image")
+			return [{ type: "image", source: { type: "base64", media_type: block.mimeType, data: block.data } }];
+		return [];
+	});
+}
+
+const isInput = (message: Message) => message.role === "user" || message.role === "system";
+
+/** The messages as the turns of a session of claude. A thought goes only to the model that signed it. */
+function turns(messages: Message[], model: string): Turn[] {
+	const answered = new Set(messages.flatMap((one) => (one.role === "toolResult" ? [one.toolCallId] : [])));
+	const safe = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "_");
+	return messages.flatMap((message): Turn[] => {
+		if (message.role === "toolResult") {
+			const content = said(message);
+			return [
+				{
+					role: "user",
+					content: [
+						{ type: "tool_result", tool_use_id: safe(message.toolCallId), content, is_error: message.isError },
+					],
+				},
+			];
+		}
+		if (message.role !== "assistant") return [{ role: "user", content: said(message) }];
+		const open: object[] = [];
+		const content = message.content.flatMap((block): object[] => {
+			if (block.type === "text") return block.text.trim() ? [{ type: "text", text: block.text }] : [];
+			if (block.type === "thinking") {
+				if (message.model !== model || !block.thinkingSignature) return [];
+				return block.redacted
+					? [{ type: "redacted_thinking", data: block.thinkingSignature }]
+					: [{ type: "thinking", thinking: block.thinking, signature: block.thinkingSignature }];
+			}
+			const id = safe(block.id);
+			if (!answered.has(block.id))
+				open.push({ type: "tool_result", tool_use_id: id, content: "No result.", is_error: true });
+			return [{ type: "tool_use", id, name: claudeName(block.name), input: block.arguments }];
+		});
+		return [{ role: "assistant", content }, { role: "user", content: open }];
+	});
+}
+
+const file = (id: string) => join(getAgentDir(), "claude-session", `${id}.json`);
+
+async function points(id: string, session: Session): Promise<Point[]> {
+	session.points ??= await readFile(file(id), "utf8").then(JSON.parse, () => []);
+	return session.points!;
+}
+
+async function keep(id: string, session: Session, point: Point) {
+	const known = await points(id, session);
+	const kept = [...known.filter((one) => !one.inside && one.hash !== point.hash), point].slice(-200);
+	session.points = kept;
+	await mkdir(join(getAgentDir(), "claude-session"), { recursive: true });
+	await writeFile(file(id), JSON.stringify(kept));
+}
+
+function stop(session: Session) {
+	clearTimeout(session.live?.idle);
+	session.live?.claude.kill();
+	session.live = undefined;
+}
+
+function result(message: Extract<Message, { role: "toolResult" }>, extra: Block[]): ToolResult {
+	const content = [...said(message), ...extra].map((block) =>
+		block.type === "text"
+			? block
+			: { type: "image" as const, data: block.source.data, mimeType: block.source.media_type },
+	);
+	return { content, isError: message.isError };
+}
+
+/** Give claude what the messages hold beyond what it heard, on the live process or on a new one. */
+async function send(
+	id: string,
+	session: Session,
+	spec: Spec,
+	key: string,
+	messages: Message[],
+	hashes: string[],
+	model: string,
+): Promise<Live> {
+	const live = session.live;
+	if (live && !live.claude.ended && live.key === key && live.hash === (hashes[live.length - 1] ?? "")) {
+		clearTimeout(live.idle);
+		const delta = messages.slice(live.length);
+		const results = delta.filter((message) => message.role === "toolResult");
+		const others = delta.filter((message) => message.role !== "toolResult");
+		const answered = live.pending.every((call) => results.some((one) => one.toolCallId === call));
+		if (results.length === live.pending.length && answered && others.every((one) => one.role !== "assistant")) {
+			if (live.pending.length) {
+				const steered = others.filter((one) => one.role === "user").flatMap(said);
+				if (steered.length) await live.claude.steer(steered);
+				// A change of the system prompt that came with the results goes with the last of them.
+				const extra = others.filter((one) => one.role === "system").flatMap(said);
+				results.forEach((one, i) =>
+					live.claude.resolve(one.toolCallId, result(one, i === results.length - 1 ? extra : [])),
+				);
+			} else live.claude.send(delta.flatMap(said));
+			return live;
+		}
+	}
+	stop(session);
+	const point = (await points(id, session))
+		.filter((one) => one.length < messages.length && hashes[one.length - 1] === one.hash)
+		.sort((a, b) => b.length - a.length)[0];
+	let resume: Spec["resume"] = point;
+	let from = point?.length ?? 0;
+	if (!messages.slice(from).every(isInput)) {
+		// Replies and tool results are no input of claude, which reads them only from a session.
+		from = messages.findLastIndex((message) => !isInput(message)) + 1;
+		resume = { session: await writeSession(spec.cwd, turns(messages.slice(0, from), model)) };
+	}
+	const claude = await Claude.start({ ...spec, resume });
+	const input = messages.slice(from).flatMap(said);
+	claude.send(input.length ? input : [{ type: "text", text: "Continue." }]);
+	return (session.live = { claude, key, length: 0, hash: "", pending: [] });
+}
+
+/** Read one reply of claude into `output`. It gives the id of the session and of the reply, and tells `heard` the
+ * place of the last tool result that claude took before it. */
+async function receive(
+	claude: Claude,
+	model: Model<any>,
+	output: AssistantMessage,
+	stream: AssistantMessageEventStream,
+	options: SimpleStreamOptions | undefined,
+	heard: (place: { session: string; at: string }) => Promise<void>,
+): Promise<{ session: string; at: string }> {
+	let session = "";
+	let took = "";
+	let at = "";
+	const json = new Map<number, string>();
+	// The blocks of the current message of claude start at this index of the reply.
+	let base = 0;
+	for (;;) {
+		const line: Line = await claude.next();
+		if (line.session_id) session = line.session_id;
+		if (line.type === "exit") throw new Error(line.error);
+		if (line.type === "assistant") at = line.uuid;
+		if (line.type === "user") took = line.uuid;
+		if (line.type === "rate_limit_event" && line.rate_limit_info.isUsingOverage)
+			throw new Error("Claude charged this reply to usage credits instead of the plan, so Pi stopped.");
+		if (line.type === "result") {
+			if (line.is_error) throw new Error(line.result || line.errors?.join("; ") || line.subtype);
+			return { session, at };
+		}
+		if (line.type !== "stream_event") continue;
+		const event = line.event;
+		await options?.onProviderStreamEvent?.(event, model);
+		if (event.type === "message_start" || event.type === "message_delta") {
+			const usage = event.message?.usage ?? event.usage;
+			const into = output.usage;
+			// A reply may take several messages of claude: each gives its input once and its output as it grows.
+			if (event.type === "message_start") {
+				if (took) await heard({ session, at: took });
+				took = "";
+				base = output.content.length;
+				into.input += usage.input_tokens ?? 0;
+				into.cacheRead += usage.cache_read_input_tokens ?? 0;
+				into.cacheWrite += usage.cache_creation_input_tokens ?? 0;
+				into.cacheWrite1h = (into.cacheWrite1h ?? 0) + (usage.cache_creation?.ephemeral_1h_input_tokens ?? 0);
+			} else {
+				into.output += usage.output_tokens ?? 0;
+				const reason = event.delta.stop_reason;
+				output.stopReason = reason === "tool_use" ? "toolUse" : reason === "max_tokens" ? "length" : "stop";
+				output.rawStopReason = reason;
+			}
+			into.totalTokens = into.input + into.output + into.cacheRead + into.cacheWrite;
+			calculateCost(model, into);
+			continue;
+		}
+		if (event.type === "message_stop") {
+			// Claude now waits for Pi's results. Any other end waits for the result of the turn.
+			if (output.stopReason === "toolUse") return { session, at };
+			continue;
+		}
+		const index = base + event.index;
+		if (event.type === "content_block_start") {
+			const block = event.content_block;
+			if (block.type === "text") {
+				output.content[index] = { type: "text", text: "" };
+				stream.push({ type: "text_start", contentIndex: index, partial: output });
+			} else if (block.type === "thinking" || block.type === "redacted_thinking") {
+				output.content[index] = {
+					type: "thinking",
+					thinking: block.type === "thinking" ? "" : "[Reasoning redacted]",
+					thinkingSignature: block.data,
+					redacted: block.type === "redacted_thinking",
+				};
+				stream.push({ type: "thinking_start", contentIndex: index, partial: output });
+			} else if (block.type === "tool_use") {
+				output.content[index] = { type: "toolCall", id: block.id, name: toolName(block.name), arguments: {} };
+				json.set(index, "");
+				stream.push({ type: "toolcall_start", contentIndex: index, partial: output });
+			}
+			continue;
+		}
+		const block = output.content[index];
+		if (!block) continue;
+		if (event.type === "content_block_delta") {
+			const delta = event.delta;
+			if (delta.type === "text_delta" && block.type === "text") {
+				block.text += delta.text;
+				stream.push({ type: "text_delta", contentIndex: index, delta: delta.text, partial: output });
+			} else if (delta.type === "thinking_delta" && block.type === "thinking") {
+				block.thinking += delta.thinking;
+				stream.push({ type: "thinking_delta", contentIndex: index, delta: delta.thinking, partial: output });
+			} else if (delta.type === "signature_delta" && block.type === "thinking") {
+				block.thinkingSignature = (block.thinkingSignature ?? "") + delta.signature;
+			} else if (delta.type === "input_json_delta" && block.type === "toolCall") {
+				const text = json.get(index) + delta.partial_json;
+				json.set(index, text);
+				block.arguments = parseStreamingJson(text);
+				stream.push({ type: "toolcall_delta", contentIndex: index, delta: delta.partial_json, partial: output });
+			}
+		} else if (event.type === "content_block_stop") {
+			if (block.type === "text")
+				stream.push({ type: "text_end", contentIndex: index, content: block.text, partial: output });
+			else if (block.type === "thinking")
+				stream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: output });
+			else stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
+		}
+	}
+}
+
+function blank(model: Model<any>): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [],
+		api: PROVIDER,
+		provider: PROVIDER,
+		model: model.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
+}
+
+function stream(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) {
+	const events = createAssistantMessageEventStream();
+	const output = blank(model);
+	const id = options?.sessionId ?? "no-session";
+	const tools = getCurrentTools(context.messages).filter((tool) => !tool.name.startsWith("__"));
+	const [first, ...rest] = context.messages;
+	const leading = first?.role === "system";
+	readUpdates(context.messages);
+	// Pi keeps a reply that failed or was aborted in its transcript, and no provider sends one.
+	const messages = (leading ? rest : context.messages).filter(
+		(one) => one.role !== "assistant" || (one.stopReason !== "error" && one.stopReason !== "aborted"),
+	);
+	// Claude tells the model its folder and its name itself, and a prompt without them is one cache for every folder.
+	const system = leading ? getCurrentSystemPrompt([first]).replace(/\n*<(cwd|model)>[\s\S]*?<\/\1>/g, "") : "";
+	const level = options?.reasoning;
+	const effort = level && (model.thinkingLevelMap?.[level] ?? (level === "minimal" ? "low" : level));
+	const spec: Spec = {
+		model: model.contextWindow >= 1_000_000 ? `${model.id}[1m]` : model.id,
+		effort,
+		system,
+		tools,
+		cwd: process.cwd(),
+		persist: tools.length > 0,
+	};
+	const session = sessions.get(id) ?? {};
+	sessions.set(id, session);
+
+	void (async () => {
+		let claude: Claude | undefined;
+		const abort = () => claude?.kill();
+		try {
+			const hashes = chain(messages);
+			const key = digest(JSON.stringify([spec.model, spec.effort, tools]));
+			// A call with no tool is a request of its own, such as a summary: it has no conversation to keep.
+			let live: Live | undefined;
+			if (tools.length) {
+				live = await send(id, session, spec, key, messages, hashes, model.id);
+				claude = live.claude;
+			} else {
+				claude = await Claude.start(spec);
+				claude.send(messages.flatMap(said));
+			}
+			options?.signal?.addEventListener("abort", abort, { once: true });
+			options?.signal?.throwIfAborted();
+			events.push({ type: "start", partial: output });
+			const results = messages.findLastIndex((message) => message.role === "toolResult") + 1;
+			const before = { length: results, hash: hashes[results - 1] ?? "", inside: true };
+			const replied = await receive(claude, model, output, events, options, async (place) => {
+				if (!live) return;
+				const point = { ...before, ...place };
+				session.last = { point, spec };
+				await keep(id, session, point);
+			});
+			if (live) {
+				live.length = messages.length + 1;
+				live.hash = chain([output], hashes.at(-1) ?? "")[0];
+				live.pending = output.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []));
+				if (!live.pending.length) {
+					const point = { length: live.length, hash: live.hash, ...replied };
+					session.last = { point, spec };
+					await keep(id, session, point);
+					const idle = live;
+					idle.idle = setTimeout(() => session.live === idle && stop(session), IDLE);
+					idle.idle.unref();
+				}
+			} else claude.kill();
+			events.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse", message: output });
+		} catch (error) {
+			if (session.live?.claude === claude) stop(session);
+			else claude?.kill();
+			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
+			output.errorMessage = error instanceof Error ? error.message : String(error);
+			events.push({ type: "error", reason: output.stopReason, error: output });
+		} finally {
+			options?.signal?.removeEventListener("abort", abort);
+			events.end();
+		}
+	})();
+	return events;
+}
+
+const SUMMARY = `Stop the work here and write a summary of this whole conversation, from which another model will continue it without seeing it. Call no tool, and reply with the summary only, in this format:
+
+## Goal
+[what the user wants, each goal if there are several]
+
+## Constraints & Preferences
+[what the user required, in their words where the words matter]
+
+## Progress
+### Done
+### In Progress
+### Blocked
+
+## Key Decisions
+[each with its reason]
+
+## Next Steps
+[in order]
+
+## Critical Context
+[the facts, data, commands and references that the work needs]
+
+Keep each section concise. Preserve exact file paths, names and error messages, and what an earlier summary in the conversation still says that holds.`;
+
+/** A summary by a branch of the session, which reads the conversation from the cache. Pi's own summary sends the whole
+ * conversation again as a new text. */
+async function summarize(session: Session, model: Model<any>, focus: string | undefined, signal: AbortSignal) {
+	if (!session.last) return undefined;
+	const { point, spec } = session.last;
+	const claude = await Claude.start({ ...spec, resume: point, persist: false });
+	const abort = () => claude.kill();
+	signal.addEventListener("abort", abort, { once: true });
+	try {
+		signal.throwIfAborted();
+		claude.send([{ type: "text", text: focus ? `${SUMMARY}\n\nAdditional focus: ${focus}` : SUMMARY }]);
+		const output = blank(model);
+		await receive(claude, model, output, createAssistantMessageEventStream(), undefined, async () => {});
+		const summary = contentText(output.content).trim();
+		return output.stopReason === "stop" && summary ? { summary, usage: output.usage } : undefined;
+	} finally {
+		signal.removeEventListener("abort", abort);
+		claude.kill();
+	}
+}
+
+export default function (pi: ExtensionAPI) {
+	pi.on("session_before_compact", async (event, ctx) => {
+		const session = sessions.get(ctx.sessionManager.getSessionId());
+		if (!session || !ctx.model || ctx.model.provider !== PROVIDER) return;
+		try {
+			const made = await summarize(session, ctx.model, event.customInstructions, event.signal);
+			const { firstKeptEntryId, tokensBefore } = event.preparation;
+			if (made) return { compaction: { ...made, firstKeptEntryId, tokensBefore } };
+		} catch (error) {
+			if (event.signal.aborted) return { cancel: true };
+			// Pi then makes its own summary, which costs more.
+			ctx.ui.notify(`The summary from the session failed: ${error instanceof Error ? error.message : error}`, "warning");
+		}
+	});
+	// Another branch is not the conversation that the last point ends.
+	pi.on("session_tree", async () => {
+		for (const session of sessions.values()) session.last = undefined;
+	});
+	pi.registerProvider(
+		createProvider({
+			id: PROVIDER,
+			name: "Claude session",
+			baseUrl: "https://api.anthropic.com",
+			auth: {
+				apiKey: {
+					name: "Claude Code login",
+					resolve: async () => ({ auth: { apiKey: PROVIDER }, source: "Claude Code" }),
+				},
+			},
+			api: { stream, streamSimple: stream },
+			// `promptCache` is left out, so Pi sends no request only to keep the cache warm.
+			models: getBuiltinModels("anthropic").map(({ compat: _, promptCache: __, ...model }) => ({
+				...model,
+				api: PROVIDER,
+				provider: PROVIDER,
+			})),
+		}),
+	);
+	pi.on("session_shutdown", async () => {
+		for (const session of sessions.values()) stop(session);
+	});
+}

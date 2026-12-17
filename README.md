@@ -1,0 +1,44 @@
+# pi-claude-session
+
+Claude in [Pi](https://pi.dev) on the Claude subscription of this machine, with as few tokens as possible.
+
+Each Pi session holds one `claude` process in JSON mode (`claude -p --input-format stream-json`). The process keeps the conversation, and each turn sends it only what is new. Pi's prompt replaces Claude Code's prompt, Claude Code's own tools are off, and Pi's tools reach the model through a private MCP server on `127.0.0.1`. The extension runs the unmodified `claude` binary with its own login and its own request label.
+
+## Use
+
+```sh
+pi install git:github.com/uael/pi-claude-session
+pi --model claude-session/claude-opus-5-5
+```
+
+`claude` must be on the `PATH` and signed in.
+
+## What saves tokens
+
+- The cache lives for one hour, so a pause of 5 to 60 minutes does not write the conversation again.
+- After a restart, a branch, another effort or an abort, a new process resumes the session of `claude` at the last place that both share, and reads the rest from the cache.
+- When a section of Pi's prompt changes during a session, only the changed lines are sent.
+- The summary of a compaction comes from a branch of the session, which reads the conversation from the cache.
+- Pi sends no request that only keeps the cache warm.
+
+## Limits
+
+- Anthropic decides how `claude -p` counts against a plan, and may change it.
+- A reply that is charged to usage credits stops Pi with an error.
+- `~/.claude/projects` holds the sessions of `claude`, and `~/.pi/agent/claude-session` the places to resume them from. Without them, the next turn sends the conversation again.
+- A change of Pi's declared tools during a session writes the cache again. With `"codemode": { "mode": "only" }`, Pi declares one tool, which stays the same.
+
+## Probes
+
+`npm run check` checks the types. The scripts run with `python3` from `probes/`:
+
+| Script | What it shows | Quota |
+| --- | --- | --- |
+| `overhead.py`, `resume.py`, `interrupt.py`, `steer.py`, `hold.py <seconds>` | what `claude` sends, on a fake API | none |
+| `shape.py`, `baseline.py` | what the extension sends on Opus, also next to plain Claude Code, on a fake API | none |
+| `cache_lifetime.py`, `compaction.py` | the cost of a cache lifetime and of a compaction window on the transcripts of this machine | none |
+| `real.py`, `pi_run.py [provider]`, `scenario.py <provider>` | tokens read, written and sent, with Haiku | a little |
+
+## License
+
+[Apache 2.0](LICENSE)
