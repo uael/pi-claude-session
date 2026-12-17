@@ -10,11 +10,10 @@ LIMIT = {"anthropic/maxResultSizeChars": 500_000}
 class Large(Fake):
     size = 0
 
-    def _mcp_post(self, h, m):
-        if m.get("method") != "tools/call":
-            return super()._mcp_post(h, m)
-        body = {"content": [{"type": "text", "text": "x" * self.size}]}
-        h.reply(200, "application/json", probe.json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": body}).encode())
+    def mcp(self, m):
+        if m["method"] != "tools/call":
+            return super().mcp(m)
+        return {"content": [{"type": "text", "text": "x" * self.size}]}
 
 
 for label, meta in (("no limit declared", None), ("limit declared", LIMIT)):

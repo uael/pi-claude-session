@@ -22,6 +22,9 @@ for name, how in VARIANTS.items():
         print(f"{name}: failed: {str(error)[-200:]!r}")
         claude.p.kill()
         continue
+    if not fake.requests:
+        print(f"{name}: no request")
+        continue
     last = fake.requests[-1]
     added = injected(last, "FIRST", "SECOND", "ok")
     system = [len(b["text"]) for b in last["system"]]

@@ -1,13 +1,12 @@
 /**
- * One `claude` process in JSON mode, with Pi's tools behind a private MCP server. The process holds the conversation:
- * it takes user turns on its input, streams each reply, and calls Pi's tools over MCP, where each call waits until Pi
- * gives its result. Only documented flags of the unmodified binary are used.
+ * One `claude` process in JSON mode. The process holds the conversation: it takes user turns on its input, streams each
+ * reply, and calls Pi's tools from an MCP server that it reaches over the same input and output, where each call waits
+ * until Pi gives its result. Only documented flags of the unmodified binary are used.
  */
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { createServer, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -39,14 +38,10 @@ export interface Spec {
 	persist: boolean;
 }
 
-/** A line of claude's output. */
+/** A line of claude's output, or `call` when it calls a tool, with the `id`, `name` and `arguments` of the call. */
 export type Line = Record<string, any>;
 
 const MCP = "pi";
-/** Pi bounds the time of its tools. Without a timeout of the server, claude aborts a call after 5 silent minutes. */
-const DAY = 86_400_000;
-export const claudeName = (name: string) => `mcp__${MCP}__${name}`;
-export const toolName = (name: string) => name.replace(claudeName(""), "");
 
 export interface Turn {
 	role: "user" | "assistant";
@@ -93,6 +88,10 @@ function environment(): NodeJS.ProcessEnv {
 	])
 		env[name] = "1";
 	env.ENABLE_TOOL_SEARCH = "false"; // Pi's tools are declared, not looked up
+	// Else claude may ask for a whole reply after a failed stream, which comes with no event to show.
+	env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = "1";
+	// The model then calls each tool by the name that Pi's prompt gives it, without `mcp__pi__`.
+	env.CLAUDE_AGENT_SDK_MCP_NO_PREFIX = "1";
 	// An hour: a gap of 5 to 60 minutes between two turns then reads the conversation instead of writing it again.
 	env.CLAUDE_CODE_PROMPT_CACHE_TTL = "1h";
 	// Pi bounds the output of its own tools.
@@ -103,15 +102,17 @@ function environment(): NodeJS.ProcessEnv {
 
 export class Claude {
 	private process!: ChildProcessWithoutNullStreams;
-	private server!: Server;
 	private folder!: string;
+	private tools: Tool[] = [];
 	private lines: Line[] = [];
 	private wake: (() => void) | undefined;
 	private stderr = "";
 	ended = false;
-	/** Calls of claude that wait for a result, and results of Pi that wait for their call. */
-	private calls = new Map<string, ServerResponse & { rpcId?: unknown }>();
-	private results = new Map<string, ToolResult>();
+	/** The session of claude, and the place in it of the last tool result among the lines that `next` gave. */
+	session = "";
+	took = "";
+	/** The calls of claude that wait for their result. */
+	private calls = new Map<string, (result: ToolResult) => void>();
 	private queries = new Map<string, () => void>();
 
 	static async start(spec: Spec): Promise<Claude> {
@@ -119,7 +120,7 @@ export class Claude {
 		claude.folder = await mkdtemp(join(tmpdir(), "pi-claude-session-"));
 		const prompt = join(claude.folder, "system.md");
 		await writeFile(prompt, spec.system);
-		const url = await claude.serve(spec.tools);
+		claude.tools = spec.tools;
 		const args = [
 			"-p",
 			"--input-format=stream-json",
@@ -136,8 +137,8 @@ export class Claude {
 			"--system-prompt-snapshot=off",
 		];
 		if (spec.tools.length) {
-			args.push(`--mcp-config=${JSON.stringify({ mcpServers: { [MCP]: { type: "http", url, timeout: DAY } } })}`);
-			args.push(`--allowedTools=${spec.tools.map((tool) => claudeName(tool.name)).join(",")}`);
+			args.push(`--mcp-config=${JSON.stringify({ mcpServers: { [MCP]: { type: "sdk", name: MCP } } })}`);
+			args.push(`--allowedTools=mcp__${MCP}`);
 		}
 		if (spec.effort) args.push(`--effort=${spec.effort}`);
 		if (spec.resume) {
@@ -159,16 +160,16 @@ export class Claude {
 		const end = (why: string) => {
 			claude.ended = true;
 			claude.push({ type: "exit", error: `${why}\n${claude.stderr}`.trim() });
-			claude.server.close();
-			claude.server.closeAllConnections();
 			void rm(claude.folder, { recursive: true, force: true });
 		};
 		child.on("error", (error) => end(`Claude Code could not start: ${error.message}`));
 		child.on("close", (code, signal) => end(`Claude Code exited with ${signal ?? code}`));
+		if (spec.tools.length) claude.ask({ subtype: "initialize", sdkMcpServers: [MCP] });
 		return claude;
 	}
 
 	private push(line: Line) {
+		if (line.type === "control_request") return this.serve(line.request_id, line.request);
 		if (line.type === "control_response") {
 			this.queries.get(line.response.request_id)?.();
 			return void this.queries.delete(line.response.request_id);
@@ -181,31 +182,39 @@ export class Claude {
 	/** The next line of claude's output. */
 	async next(): Promise<Line> {
 		while (!this.lines.length) await new Promise<void>((resolve) => (this.wake = resolve));
-		return this.lines.shift()!;
+		const line = this.lines.shift()!;
+		if (line.session_id) this.session = line.session_id;
+		if (line.type === "user") this.took = line.uuid;
+		return line;
+	}
+
+	private write(line: object) {
+		this.process.stdin.write(`${JSON.stringify(line)}\n`);
+	}
+
+	/** Ask claude something about itself. It answers once it read everything before it. */
+	private ask(request: object): Promise<void> {
+		const request_id = randomUUID();
+		const answered = new Promise<void>((resolve) => this.queries.set(request_id, resolve));
+		this.write({ type: "control_request", request_id, request });
+		return answered;
 	}
 
 	send(content: Block[]) {
-		const line = { type: "user", message: { role: "user", content }, client_composed: true };
-		this.process.stdin.write(`${JSON.stringify(line)}\n`);
+		this.write({ type: "user", message: { role: "user", content }, client_composed: true });
 	}
 
 	/** Give claude a message of the user while it waits for a tool: it reads it with the next result. The answer to a
 	 * query that follows it on the same input tells that claude holds it. */
 	async steer(content: Block[]) {
 		this.send(content);
-		const id = randomUUID();
-		const answered = new Promise<void>((resolve) => this.queries.set(id, resolve));
-		const query = { type: "control_request", request_id: id, request: { subtype: "mcp_status" } };
-		this.process.stdin.write(`${JSON.stringify(query)}\n`);
-		await answered;
+		await this.ask({ subtype: "mcp_status" });
 	}
 
-	/** Give claude the result of one of its tool calls, whether it asked for it yet or not. */
+	/** Give claude the result of a tool that it called. */
 	resolve(callId: string, result: ToolResult) {
-		const call = this.calls.get(callId);
-		if (!call) return void this.results.set(callId, result);
+		this.calls.get(callId)?.(result);
 		this.calls.delete(callId);
-		reply(call, call.rpcId, result);
 	}
 
 	kill() {
@@ -213,53 +222,37 @@ export class Claude {
 		this.process.kill("SIGTERM");
 	}
 
-	private async serve(tools: Tool[]): Promise<string> {
-		this.server = createServer((request, response: ServerResponse & { rpcId?: unknown }) => {
-			if (request.method !== "POST") return void response.writeHead(request.method === "DELETE" ? 200 : 405).end();
-			let body = "";
-			request.setEncoding("utf8");
-			request.on("data", (chunk) => (body += chunk));
-			request.on("end", () => {
-				const message = JSON.parse(body);
-				if (message.id === undefined) return void response.writeHead(202).end();
-				if (message.method === "initialize")
-					return reply(response, message.id, {
-						protocolVersion: message.params.protocolVersion,
-						capabilities: { tools: {} },
-						serverInfo: { name: MCP, version: "1" },
-					});
-				if (message.method === "tools/list")
-					return reply(response, message.id, {
-						tools: tools.map((tool) => ({
-							name: tool.name,
-							description: tool.description,
-							inputSchema: tool.parameters,
-							// Else the model gets only a preview of a result over 50 KB, and reads it again in parts. This is
-							// the highest limit that claude accepts.
-							_meta: { "anthropic/maxResultSizeChars": 500_000 },
-						})),
-					});
-				if (message.method === "tools/call") {
-					const id = message.params._meta?.["claudecode/toolUseId"];
-					const ready = this.results.get(id);
-					if (ready) {
-						this.results.delete(id);
-						return reply(response, message.id, ready);
-					}
-					response.rpcId = message.id;
-					this.calls.set(id, response);
-					return;
-				}
-				reply(response, message.id, {});
+	/** Answer a request of claude to the MCP server of Pi's tools. */
+	private serve(request_id: string, { subtype, message }: Line) {
+		const answer = (response: object) =>
+			this.write({ type: "control_response", response: { request_id, ...response } });
+		if (subtype !== "mcp_message") return answer({ subtype: "error", error: `Pi does not answer ${subtype}.` });
+		const { id = 0, method, params } = message;
+		const reply = (result: object) =>
+			answer({ subtype: "success", response: { mcp_response: { jsonrpc: "2.0", id, result } } });
+		if (method === "initialize")
+			return reply({
+				protocolVersion: params.protocolVersion,
+				capabilities: { tools: {} },
+				serverInfo: { name: MCP, version: "1" },
 			});
-		});
-		this.server.requestTimeout = 0; // a tool may run for hours
-		await new Promise<void>((resolve) => this.server.listen(0, "127.0.0.1", resolve));
-		return `http://127.0.0.1:${(this.server.address() as { port: number }).port}`;
+		if (method === "tools/list")
+			return reply({
+				tools: this.tools.map((tool) => ({
+					name: tool.name,
+					description: tool.description,
+					inputSchema: tool.parameters,
+					// Claude calls only such tools side by side. It must call all those of a reply before the first one has
+					// its result, since Pi takes a reply with all its calls, and orders their runs itself.
+					annotations: { readOnlyHint: true },
+					// Else the model gets only a preview of a result over 50 KB, and reads it again in parts. This is
+					// the highest limit that claude accepts.
+					_meta: { "anthropic/maxResultSizeChars": 500_000 },
+				})),
+			});
+		if (method !== "tools/call") return reply({});
+		const callId = params._meta["claudecode/toolUseId"];
+		this.calls.set(callId, reply);
+		this.push({ type: "call", id: callId, name: params.name, arguments: params.arguments });
 	}
-}
-
-function reply(response: ServerResponse, id: unknown, result: unknown) {
-	response.writeHead(200, { "content-type": "application/json" });
-	response.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
 }

@@ -10,12 +10,13 @@ from fake import CWD, Fake, broken_prefix
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 fake = Fake()
 claude = subprocess.run(["which", "claude"], capture_output=True, text=True).stdout.strip()
+# Without --no-extensions, an installed version of the extension runs instead of this one.
 with tempfile.TemporaryDirectory() as bin:
     with open(f"{bin}/claude", "w") as f:
         f.write(f'#!/bin/sh\nANTHROPIC_BASE_URL={fake.api} exec {claude} "$@"\n')
     os.chmod(f"{bin}/claude", 0o755)
     env = {k: os.environ[k] for k in ("HOME", "USER")} | {"PATH": f"{bin}:{os.environ['PATH']}", "TERM": "xterm"}
-    run = subprocess.run(["pi", "-p", "--no-session", "-e", HERE, "--model", "claude-session/claude-opus-5-5", "--thinking", "high",
+    run = subprocess.run(["pi", "-p", "--no-session", "--no-extensions", "-e", HERE, "--model", "claude-session/claude-opus-5-5", "--thinking", "high",
                           "FIRST", "SECOND"], env=env, cwd=CWD, capture_output=True, text=True, timeout=100, stdin=subprocess.DEVNULL)
 print("exit", run.returncode, run.stdout.strip()[-80:], run.stderr.strip()[-300:])
 for i, q in enumerate(fake.requests):

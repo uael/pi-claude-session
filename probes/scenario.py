@@ -20,6 +20,8 @@ class Pi:
         env = {k: os.environ[k] for k in ("HOME", "USER", "PATH", "TERM", "PI_CACHE_RETENTION") if k in os.environ}
         args = ["pi", "--mode", "rpc", "--model", f"{provider}/claude-haiku-4-5", "--session-dir", sessions,
                 "--append-system-prompt", nonce, "-e", HERE, *more]
+        if provider == "claude-session":  # else an installed version of the extension runs instead of this one
+            args.append("--no-extensions")
         self.p = subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True)
         self.events = queue.Queue()
