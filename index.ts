@@ -340,7 +340,11 @@ async function receive(
 		if (line.type === "rate_limit_event" && line.rate_limit_info.isUsingOverage)
 			throw new Error("Claude charged this reply to usage credits instead of the plan, so Pi stopped.");
 		if (line.type === "result") {
-			if (line.is_error) throw new Error(line.result || line.errors?.join("; ") || line.subtype);
+			if (line.is_error) {
+				const why = line.result || line.errors?.join("; ") || line.subtype;
+				// Pi tries again only after an error whose words it knows.
+				throw new Error(/connection .*lost/i.test(why) ? `Connection lost. ${why}` : why);
+			}
 			if (calls().length) throw new Error("Claude ended its turn without an answer to its tool calls.");
 			return { session: claude.session, at };
 		}
