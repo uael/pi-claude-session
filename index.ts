@@ -68,6 +68,8 @@ interface Live {
 
 interface Session {
 	live?: Live;
+	/** The session of Pi that this one was copied from, whose points hold for what both share. */
+	parent?: string;
 	points?: Point[];
 	/** Where the conversation of Pi stands now, for a summary of it. */
 	last?: { point: Point; spec: Spec };
@@ -190,7 +192,8 @@ function turns(messages: Message[], model: string): Turn[] {
 const file = (id: string) => join(getAgentDir(), "claude-session", `${id}.json`);
 
 async function points(id: string, session: Session): Promise<Point[]> {
-	session.points ??= await readFile(file(id), "utf8").then(JSON.parse, () => []);
+	const read = (one: string) => readFile(file(one), "utf8").then(JSON.parse);
+	session.points ??= await read(id).catch(() => (session.parent ? read(session.parent) : [])).catch(() => []);
 	return session.points!;
 }
 
@@ -530,6 +533,11 @@ export default function (pi: ExtensionAPI) {
 			// Pi then makes its own summary, which costs more.
 			ctx.ui.notify(`The summary from the session failed: ${error instanceof Error ? error.message : error}`, "warning");
 		}
+	});
+	pi.on("session_start", async (_event, ctx) => {
+		const { id, parentSession } = ctx.sessionManager.getHeader() ?? {};
+		const parent = parentSession?.match(/_([^_/]+)\.jsonl$/)?.[1];
+		if (id && parent) sessions.set(id, { ...sessions.get(id), parent });
 	});
 	// Another branch is not the conversation that the last point ends.
 	pi.on("session_tree", async () => {

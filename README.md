@@ -17,6 +17,7 @@ pi --model claude-session/claude-opus-5-5
 
 - The cache lives for one hour, so a pause of 5 to 60 minutes does not write the conversation again.
 - After a restart, a branch, another effort or an abort, a new process resumes the session of `claude` at the last place that both share, and reads the rest from the cache.
+- A copy of a session, such as a fork, resumes from the places of the session that it came from.
 - When a section of Pi's prompt changes during a session, only the changed lines are sent.
 - The summary of a compaction comes from a branch of the session, which reads the conversation from the cache.
 - Pi sends no request that only keeps the cache warm.
