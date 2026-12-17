@@ -17,7 +17,6 @@ import {
 	calculateCost,
 	contentText,
 	createAssistantMessageEventStream,
-	createProvider,
 	getCurrentSystemPrompt,
 	getCurrentTools,
 	type Message,
@@ -536,26 +535,20 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_tree", async () => {
 		for (const session of sessions.values()) session.last = undefined;
 	});
-	pi.registerProvider(
-		createProvider({
-			id: PROVIDER,
-			name: "Claude session",
-			baseUrl: "https://api.anthropic.com",
-			auth: {
-				apiKey: {
-					name: "Claude Code login",
-					resolve: async () => ({ auth: { apiKey: PROVIDER }, source: "Claude Code" }),
-				},
-			},
-			api: { stream, streamSimple: stream },
-			// `promptCache` is left out, so Pi sends no request only to keep the cache warm.
-			models: getBuiltinModels("anthropic").map(({ compat: _, promptCache: __, ...model }) => ({
-				...model,
-				api: PROVIDER,
-				provider: PROVIDER,
-			})),
-		}),
-	);
+	pi.registerProvider(PROVIDER, {
+		name: "Claude session",
+		baseUrl: "https://api.anthropic.com",
+		// No key is sent: claude signs in itself. A fixed one makes Pi take the provider as ready at once, else Pi may
+		// choose its first model before it checked, and start on another provider.
+		apiKey: "claude-code-login",
+		api: PROVIDER,
+		streamSimple: stream,
+		// `promptCache` is left out, so Pi sends no request only to keep the cache warm.
+		models: getBuiltinModels("anthropic").map(({ compat: _, promptCache: __, ...model }) => ({
+			...model,
+			api: PROVIDER,
+		})),
+	});
 	pi.on("session_shutdown", async () => {
 		for (const session of sessions.values()) stop(session);
 	});
