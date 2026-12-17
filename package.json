@@ -5,16 +5,17 @@
   "keywords": [
     "pi-package",
     "pi",
+    "pi-extension",
     "claude",
     "claude-code"
   ],
   "license": "Apache-2.0",
-  "author": "Abel Lucas",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/uael/pi-claude-session.git"
   },
   "type": "module",
+  "author": "Abel Lucas",
   "pi": {
     "extensions": [
       "./index.ts"
