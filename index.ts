@@ -107,17 +107,36 @@ const updates = new WeakMap<Message, string>();
 
 export function changed(name: string, before: string, after: string): string {
 	const [a, b] = [before.split("\n"), after.split("\n")];
-	let start = 0;
-	while (start < a.length && start < b.length && a[start] === b[start]) start++;
-	let end = 0;
-	while (end < a.length - start && end < b.length - start && a.at(-1 - end) === b.at(-1 - end)) end++;
-	if (start > 0 && start === a.length - end) start--; // an insertion needs the line that it follows
-	const part = (lines: string[]) => lines.slice(start, lines.length - end).join("\n");
-	const text = part(b)
-		? `In the system prompt section "${name}", this text:\n\n${part(a)}\n\nis now:\n\n${part(b)}`
-		: `The system prompt section "${name}" no longer holds this text:\n\n${part(a)}`;
+	// same[i][j]: how many lines the texts from a[i] and from b[j] share, in order.
+	const same = Array.from({ length: a.length + 1 }, () => new Uint32Array(b.length + 1));
+	for (let i = a.length - 1; i >= 0; i--)
+		for (let j = b.length - 1; j >= 0; j--)
+			same[i][j] = a[i] === b[j] ? same[i + 1][j + 1] + 1 : Math.max(same[i + 1][j], same[i][j + 1]);
+	// A line that goes needs no more than the start that tells it from the others.
+	const start = (line: string) => {
+		const cut = line.slice(0, 80);
+		return [...a, ...b].some((other) => other !== line && other.startsWith(cut)) ? line : `${cut}…`;
+	};
+	const lines: string[] = [];
+	let [i, j, kept] = [0, 0, 0];
+	while (i < a.length || j < b.length) {
+		if (i < a.length && j < b.length && a[i] === b[j]) {
+			i++;
+			j++;
+			kept = i;
+		} else if (j === b.length || (i < a.length && same[i + 1][j] >= same[i][j + 1])) {
+			lines.push(`-${a[i].length > 80 ? start(a[i]) : a[i]}`);
+			i++;
+		} else {
+			// An insertion needs the line that it follows.
+			if (kept === i && i > 0 && b[j - 1] === a[i - 1]) lines.push(` ${a[i - 1].length > 80 ? start(a[i - 1]) : a[i - 1]}`);
+			lines.push(`+${b[j]}`);
+			j++;
+		}
+	}
+	const diff = `The system prompt section "${name}" changed. A line with "-" left it, also where only its start stands here, and a line with "+" entered it:\n\n${lines.join("\n")}`;
 	const whole = `Updated system prompt section "${name}":\n\n${after}`;
-	return text.length < whole.length ? text : whole;
+	return diff.length < whole.length ? diff : whole;
 }
 
 function readUpdates(messages: readonly Message[]) {

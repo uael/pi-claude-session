@@ -234,6 +234,9 @@ export class Claude {
 							name: tool.name,
 							description: tool.description,
 							inputSchema: tool.parameters,
+							// Else the model gets only a preview of a result over 50 KB, and reads it again in parts. This is
+							// the highest limit that claude accepts.
+							_meta: { "anthropic/maxResultSizeChars": 500_000 },
 						})),
 					});
 				if (message.method === "tools/call") {
