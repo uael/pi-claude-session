@@ -160,7 +160,9 @@ function readUpdates(messages: readonly Message[]) {
 function said(message: Message): Block[] {
 	if (message.role === "system") {
 		const text = updates.get(message) ?? renderSystemMessageUpdate(message);
-		return text ? [{ type: "text", text }] : [];
+		// The model reads adjacent text blocks as one text: without the blank line, the message that follows joins the
+		// last line of the update.
+		return text ? [{ type: "text", text: `${text}\n\n` }] : [];
 	}
 	if (typeof message.content === "string") return [{ type: "text", text: message.content }];
 	return message.content.flatMap((block): Block[] => {
