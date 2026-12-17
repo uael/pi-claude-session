@@ -4,14 +4,19 @@ Claude in [Pi](https://pi.dev) on the Claude subscription of this machine, with 
 
 Each Pi session holds one `claude` process in JSON mode (`claude -p --input-format stream-json`). The process keeps the conversation, and each turn sends it only what is new. Pi's prompt replaces Claude Code's prompt, Claude Code's own tools are off, and Pi's tools reach the model under their own names, through an MCP server on the same input and output. The extension runs the unmodified `claude` binary with its own login and its own request label.
 
-## Use
+## Install
 
 ```sh
 pi install git:github.com/uael/pi-claude-session
-pi --model claude-session/claude-opus-5-5
 ```
 
 `claude` must be on the `PATH` and signed in.
+
+## Use
+
+```sh
+pi --model claude-session/claude-opus-5-5
+```
 
 Pi runs a tool only once `claude` calls it. A call that `claude` refuses, such as one of an unknown tool or with a broken input, runs nothing, and Pi shows the refusal that the model got.
 
