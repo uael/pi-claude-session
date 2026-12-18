@@ -28,7 +28,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { type Account, Limited, onChange, pick, record, type Settings, shares, when } from "./accounts.ts";
+import { type Account, Limited, onChange, order, pick, record, type Settings, when } from "./accounts.ts";
 import {
 	type Block,
 	Claude,
@@ -45,24 +45,40 @@ const IDLE = 10 * 60_000;
 /** How long the cache of a reply lives on its account. */
 const CACHE = 5 * 60_000;
 
-/** Pi's settings of this provider, and the interface of the newest session of this Pi. */
+/** Pi's settings of this provider, and the newest session of this Pi: its interface, folder and provider. */
 let settings = (): Settings => ({});
 let ui: ExtensionContext["ui"] | undefined;
+let cwd = "";
+let provider: string | undefined;
 /** The account of the last process that this Pi started. */
 let current: string | undefined;
 
-/** Show in the footer the share that each account used of its fullest window, the account of this Pi first in bold. */
+/** Show in the footer each account in the order that this Pi takes them, with the share that it used of each window,
+ * the shortest first, or when it resets if it reached a limit. While the model is of this provider, the account in use
+ * is in bold, behind a bar of its fullest window. */
 function showAccounts() {
 	if (!ui) return;
 	const { theme } = ui;
-	const text = shares()
-		.map(({ name, used, until }) => {
-			const label = name === current ? theme.bold(theme.fg("text", name)) : theme.fg("dim", name);
-			if (until) return `${label} ${theme.fg("error", "100%")}${theme.fg("dim", ` until ${when(until)}`)}`;
-			return `${label} ${theme.fg(used >= 0.85 ? "error" : used >= 0.6 ? "warning" : "success", `${Math.round(used * 100)}%`)}`;
-		})
-		.join("  ");
-	ui.setStatus(PROVIDER, text || undefined);
+	const tone = (used: number) => (used >= 0.85 ? "error" : used >= 0.6 ? "warning" : "success");
+	let all: ReturnType<typeof order>;
+	try {
+		all = order(settings(), cwd);
+	} catch {
+		return ui.setStatus(PROVIDER, undefined);
+	}
+	const inUse = all.find((one) => one.name === current && !one.until);
+	if (inUse) all = [inUse, ...all.filter((one) => one !== inUse)];
+	const text = all.map(({ name, windows, used, until }, index) => {
+		const active = index === 0 && provider === PROVIDER;
+		const label = active ? theme.bold(theme.fg("text", name)) : theme.fg("dim", name);
+		const value = until
+			? theme.fg("error", when(until))
+			: theme.fg(tone(used), `${windows.length ? windows.map((one) => Math.round(one * 100)).join("/") : 0}%`);
+		const full = Math.round(Math.min(1, until ? 1 : used) * 8);
+		const bar = theme.fg(until ? "error" : tone(used), "━".repeat(full)) + theme.fg("borderMuted", "━".repeat(8 - full));
+		return active ? `${label} ${bar} ${value}` : `${label} ${value}`;
+	});
+	ui.setStatus(PROVIDER, all.length ? text.join("  ") : undefined);
 }
 
 /** A place from which a session of claude can be resumed: its line `at` ends the first `length` messages of the
@@ -657,6 +673,8 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("session_start", async (_event, ctx) => {
 		ui = ctx.ui;
+		cwd = ctx.cwd;
+		provider = ctx.model?.provider;
 		showAccounts();
 		// Other Pis learn of the limits too, and a window that resets empties.
 		stopWatch?.();
@@ -684,6 +702,10 @@ export default function (pi: ExtensionAPI) {
 			...model,
 			api: PROVIDER,
 		})),
+	});
+	pi.on("model_select", async (event) => {
+		provider = event.model.provider;
+		showAccounts();
 	});
 	pi.on("session_shutdown", async () => {
 		stopWatch?.();
