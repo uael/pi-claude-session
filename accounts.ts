@@ -10,7 +10,7 @@
  * takes over.
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -24,21 +24,26 @@ export interface Settings {
 	prefer?: Record<string, string[]>;
 }
 
-/** What the last request of an account told of its limits: the share used of its fullest window, and the time in
- * seconds until which it serves no request, when it reached a limit. */
+/** What the last request of an account told of its limits: the share used of each window and when the window resets,
+ * and the time in seconds until which it serves no request, when it reached a limit. */
 interface Use {
+	windows?: Record<string, { utilization: number; resetsAt?: number }>;
+	until?: number;
+}
+
+/** Where an account stands now: the share used of its fullest window, a window that reset since counting as empty, and
+ * the time until which it serves no request, if it reached a limit. */
+export interface Share {
+	name: string;
 	used: number;
 	until?: number;
 }
 
-const when = (seconds: number) =>
-	new Date(seconds * 1000).toLocaleString(undefined, {
-		weekday: "short",
-		day: "numeric",
-		month: "short",
-		hour: "2-digit",
-		minute: "2-digit",
-	});
+const now = () => Date.now() / 1000;
+
+/** A time within the week to come, as each limit resets within a week. */
+export const when = (seconds: number) =>
+	new Date(seconds * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 /** A reply that the account of its process could not serve, since the account reached a limit. */
 export class Limited extends Error {
@@ -78,35 +83,56 @@ function use(name: string): Use {
 	try {
 		known.set(name, JSON.parse(readFileSync(join(uses(), `${name}.json`), "utf8")));
 	} catch {}
-	return known.get(name) ?? { used: 0 };
+	return known.get(name) ?? {};
+}
+
+function share(name: string): Share {
+	const { windows = {}, until } = use(name);
+	const live = Object.values(windows).filter((one) => (one.resetsAt ?? Infinity) > now());
+	return { name, used: Math.max(0, ...live.map((one) => one.utilization)), until: until && until > now() ? until : undefined };
+}
+
+/** Where each account stands now, in the order of the tokens file. */
+export const shares = () => accounts().map((one) => share(one.name));
+
+/** Call `changed` when any Pi of the machine learns of the limits of an account. */
+export function onChange(changed: () => void) {
+	mkdirSync(uses(), { recursive: true });
+	return watch(uses(), changed);
 }
 
 /** Keep what a `rate_limit_event` of claude tells of an account, and give the time until which the account serves
  * no request when it reached a limit, or when it charges the reply to usage credits beyond the plan. */
 export function record(name: string, info: Record<string, any>): number | undefined {
-	const windows: Record<string, any>[] = Object.values(info.unifiedWindows ?? {});
 	// The utilization beside the windows can be that of the usage credits, which is no limit of the plan.
-	const used = windows.length ? Math.max(...windows.map((one) => one.utilization ?? 0)) : (info.utilization ?? 0);
+	const windows = Object.fromEntries(
+		Object.entries<Record<string, any>>(info.unifiedWindows ?? {}).map(([kind, one]) => [
+			kind,
+			{ utilization: one.utilization ?? 0, resetsAt: one.resetsAt },
+		]),
+	);
 	let until: number | undefined;
 	if (info.status === "rejected" || info.isUsingOverage) {
-		const ends = windows.filter((one) => one.status === "rejected").map((one) => one.resetsAt ?? 0);
+		const ends = Object.values<Record<string, any>>(info.unifiedWindows ?? {})
+			.filter((one) => one.status === "rejected")
+			.map((one) => one.resetsAt ?? 0);
 		if (info.status === "rejected") ends.push(info.resetsAt ?? 0);
 		// Without an end from claude, the account is tried again five minutes later.
-		until = Math.max(...ends, 0) || Math.ceil(Date.now() / 1000) + 300;
+		until = Math.max(...ends, 0) || Math.ceil(now()) + 300;
 	}
-	const now: Use = { used, until };
-	if (JSON.stringify(known.get(name)) !== JSON.stringify(now)) {
-		known.set(name, now);
+	const fresh: Use = { windows, until };
+	if (JSON.stringify(known.get(name)) !== JSON.stringify(fresh)) {
+		known.set(name, fresh);
 		mkdirSync(uses(), { recursive: true });
 		// Another Pi may read the file while this one writes it.
 		const file = join(uses(), `${name}.json`);
-		writeFileSync(`${file}.${process.pid}`, JSON.stringify(now));
+		writeFileSync(`${file}.${process.pid}`, JSON.stringify(fresh));
 		renameSync(`${file}.${process.pid}`, file);
 	}
 	return until;
 }
 
-const free = (name: string) => (use(name).until ?? 0) <= Date.now() / 1000;
+const free = (name: string) => !share(name).until;
 
 /** The account that a new process in `cwd` takes: `keep` while it is free, else the first free one in the order of
  * the settings. None runs on the login of the machine. It fails when every account reached a limit. */
@@ -124,7 +150,7 @@ export function pick(settings: Settings, cwd: string, keep?: string): Account | 
 	const missing = first.filter((name) => !by.has(name));
 	if (missing.length)
 		throw new Error(`The setting claude-session.prefer names ${missing.join(", ")}, which ${tokensFile()} lacks.`);
-	const rest = all.filter((one) => !first.includes(one.name)).sort((a, b) => use(a.name).used - use(b.name).used);
+	const rest = all.filter((one) => !first.includes(one.name)).sort((a, b) => share(a.name).used - share(b.name).used);
 	const chosen = [...first.map((name) => by.get(name)!), ...rest].find((one) => free(one.name));
 	if (chosen) return chosen;
 	const ends = all.map((one) => `${one.name} until ${when(use(one.name).until!)}`).join(", ");
