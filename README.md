@@ -36,7 +36,7 @@ The setting `claude-session.prefer` of Pi gives the accounts to try first under 
 "claude-session": { "prefer": { "~": ["personal"], "~/work": ["work"] } }
 ```
 
-The other accounts follow, the least used first. A new process takes the first account that has not reached a limit, or the account of the last reply while its cache lives. When an account reaches a limit, or when its reply would be charged to usage credits, the reply moves to the next account, and every Pi of the machine leaves the account aside until the limit resets. `~/.pi/agent/claude-session/accounts` keeps what each account last told of its limits, and the footer shows the percent that each account used of its fullest window, such as `personal 100% until Mon 14:00  work 12%`, with the account of the session in bold. A window that has reset since counts as empty.
+The other accounts follow, the least used first. A new process takes the first account that has not reached a limit, or the account of the last reply while its cache lives. When an account reaches a limit, or when its reply would be charged to usage credits, the reply moves to the next account, and every Pi of the machine leaves the account aside until the limit resets. `~/.pi/agent/claude-session/accounts` keeps what each account last told of its limits, and the footer shows the accounts in the order that the session takes them, with the percent that each one used of each window, the shortest first, or when it resets if it reached a limit, such as `work ━━━━━━━━ 3/40%  personal Mon 14:00`. A window that has reset since counts as empty. While the model is of this provider, the account in use is in bold, followed by a bar of its fullest window.
 
 ## What saves tokens
 

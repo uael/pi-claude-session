@@ -31,13 +31,19 @@ interface Use {
 	until?: number;
 }
 
-/** Where an account stands now: the share used of its fullest window, a window that reset since counting as empty, and
- * the time until which it serves no request, if it reached a limit. */
+/** Where an account stands now: the share used of each of its windows, the shortest first, a window that reset since
+ * counting as empty; the share of its fullest window; and the time until which it serves no request, if it reached a
+ * limit. */
 export interface Share {
 	name: string;
+	windows: number[];
 	used: number;
 	until?: number;
 }
+
+/** The windows that claude names, the shortest first. Another window follows them. */
+const SPANS = ["five_hour", "seven_day"];
+const span = (kind: string) => (SPANS.includes(kind) ? SPANS.indexOf(kind) : SPANS.length);
 
 const now = () => Date.now() / 1000;
 
@@ -88,12 +94,11 @@ function use(name: string): Use {
 
 function share(name: string): Share {
 	const { windows = {}, until } = use(name);
-	const live = Object.values(windows).filter((one) => (one.resetsAt ?? Infinity) > now());
-	return { name, used: Math.max(0, ...live.map((one) => one.utilization)), until: until && until > now() ? until : undefined };
+	const used = Object.entries(windows)
+		.sort(([a], [b]) => span(a) - span(b) || a.localeCompare(b))
+		.map(([, one]) => ((one.resetsAt ?? Infinity) > now() ? one.utilization : 0));
+	return { name, windows: used, used: Math.max(0, ...used), until: until && until > now() ? until : undefined };
 }
-
-/** Where each account stands now, in the order of the tokens file. */
-export const shares = () => accounts().map((one) => share(one.name));
 
 /** Call `changed` when any Pi of the machine learns of the limits of an account. */
 export function onChange(changed: () => void) {
@@ -132,27 +137,33 @@ export function record(name: string, info: Record<string, any>): number | undefi
 	return until;
 }
 
-const free = (name: string) => !share(name).until;
-
-/** The account that a new process in `cwd` takes: `keep` while it is free, else the first free one in the order of
- * the settings. None runs on the login of the machine. It fails when every account reached a limit. */
-export function pick(settings: Settings, cwd: string, keep?: string): Account | undefined {
-	const all = accounts();
-	if (!all.length) return undefined;
-	const by = new Map(all.map((one) => [one.name, one]));
-	if (keep && by.has(keep) && free(keep)) return by.get(keep);
+/** The accounts in the order that a new process in `cwd` tries them: the free ones in the order of the settings, then
+ * those at a limit, the first to reset first. */
+export function order(settings: Settings, cwd: string): Share[] {
+	const all = accounts().map((one) => share(one.name));
 	const folder = (path: string) => resolve(path.replace(/^~(?=$|\/)/, homedir()));
 	const [, first = []] =
 		Object.entries(settings.prefer ?? {})
 			.map(([path, names]) => [folder(path), names] as const)
 			.filter(([path]) => cwd === path || cwd.startsWith(path.endsWith(sep) ? path : path + sep))
 			.sort((a, b) => b[0].length - a[0].length)[0] ?? [];
-	const missing = first.filter((name) => !by.has(name));
+	const missing = first.filter((name) => !all.some((one) => one.name === name));
 	if (missing.length)
 		throw new Error(`The setting claude-session.prefer names ${missing.join(", ")}, which ${tokensFile()} lacks.`);
-	const rest = all.filter((one) => !first.includes(one.name)).sort((a, b) => share(a.name).used - share(b.name).used);
-	const chosen = [...first.map((name) => by.get(name)!), ...rest].find((one) => free(one.name));
-	if (chosen) return chosen;
-	const ends = all.map((one) => `${one.name} until ${when(use(one.name).until!)}`).join(", ");
+	const rest = all.filter((one) => !first.includes(one.name)).sort((a, b) => a.used - b.used);
+	const ranked = [...first.map((name) => all.find((one) => one.name === name)!), ...rest];
+	return [...ranked.filter((one) => !one.until), ...ranked.filter((one) => one.until).sort((a, b) => a.until! - b.until!)];
+}
+
+/** The account that a new process in `cwd` takes: `keep` while it is free, else the first in `order`. None runs on
+ * the login of the machine. It fails when every account reached a limit. */
+export function pick(settings: Settings, cwd: string, keep?: string): Account | undefined {
+	const all = accounts();
+	if (!all.length) return undefined;
+	const kept = all.find((one) => one.name === keep);
+	if (kept && !share(kept.name).until) return kept;
+	const [first] = order(settings, cwd);
+	if (first && !first.until) return all.find((one) => one.name === first.name);
+	const ends = all.map((one) => `${one.name} until ${when(share(one.name).until!)}`).join(", ");
 	throw new Error(`Every Claude account reached its limit: ${ends}.`);
 }
