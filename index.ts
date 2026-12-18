@@ -78,7 +78,7 @@ function showAccounts() {
 		const bar = theme.fg(until ? "error" : tone(used), "━".repeat(full)) + theme.fg("borderMuted", "━".repeat(8 - full));
 		return active ? `${label} ${bar} ${value}` : `${label} ${value}`;
 	});
-	ui.setStatus(PROVIDER, all.length ? text.join("  ") : undefined);
+	ui.setStatus(PROVIDER, all.length ? `${theme.fg("dim", "claude")} ${text.join("  ")}` : undefined);
 }
 
 /** A place from which a session of claude can be resumed: its line `at` ends the first `length` messages of the
