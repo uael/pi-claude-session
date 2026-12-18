@@ -49,7 +49,9 @@ interface Point {
 	hash: string;
 	session: string;
 	at: string;
-	/** A tool result inside a turn, kept only until the next point: an interrupted turn resumes from it. */
+	/** A tool result inside a turn. An interrupted turn resumes from it, and so does a copy of the session cut before a
+	 * later reply, such as the copy that a capture makes in the middle of a run: without it, the copy writes its whole
+	 * history as a new session, and the cache of all of it is written again. */
 	inside?: boolean;
 }
 
@@ -222,7 +224,7 @@ async function points(id: string, session: Session): Promise<Point[]> {
 
 async function keep(id: string, session: Session, point: Point) {
 	const known = await points(id, session);
-	const kept = [...known.filter((one) => !one.inside && one.hash !== point.hash), point].slice(-200);
+	const kept = [...known.filter((one) => one.hash !== point.hash), point].slice(-1000);
 	session.points = kept;
 	await mkdir(join(getAgentDir(), "claude-session"), { recursive: true });
 	await writeFile(file(id), JSON.stringify(kept));
