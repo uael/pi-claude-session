@@ -92,8 +92,9 @@ function environment(): NodeJS.ProcessEnv {
 	env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = "1";
 	// The model then calls each tool by the name that Pi's prompt gives it, without `mcp__pi__`.
 	env.CLAUDE_AGENT_SDK_MCP_NO_PREFIX = "1";
-	// An hour: a gap of 5 to 60 minutes between two turns then reads the conversation instead of writing it again.
-	env.CLAUDE_CODE_PROMPT_CACHE_TTL = "1h";
+	// Five minutes, whose writes cost 1.25 times an input token against 2 for an hour: a session that waits longer
+	// compacts first, or writes its context again.
+	env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m";
 	// Pi bounds the output of its own tools.
 	env.MAX_MCP_OUTPUT_TOKENS = "1000000";
 	env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH = "1000000";

@@ -22,7 +22,7 @@ Pi runs a tool only once `claude` calls it. A call that `claude` refuses, such a
 
 ## What saves tokens
 
-- The cache lives for one hour, so a pause of 5 to 60 minutes does not write the conversation again.
+- The cache lives for five minutes, whose writes cost 1.25 times an input token against 2 for an hour. A pause of more than five minutes writes the conversation again, unless the session compacts before it.
 - After a restart, a branch, another effort or an abort, a new process resumes the session of `claude` at the last place that both share, and reads the rest from the cache.
 - A copy of a session, such as a fork, resumes from the places of the session that it came from.
 - When a section of Pi's prompt changes during a session, only the changed lines are sent.
