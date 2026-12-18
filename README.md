@@ -35,6 +35,7 @@ Pi runs a tool only once `claude` calls it. A call that `claude` refuses, such a
 - A reply that is charged to usage credits stops Pi with an error.
 - `~/.claude/projects` holds the sessions of `claude`, and `~/.pi/agent/claude-session` the places to resume them from. Without them, the next turn sends the conversation again.
 - A change of Pi's declared tools during a session writes the cache again. With `"codemode": { "mode": "only" }`, Pi declares one tool, which stays the same.
+- An extension that returns a whole `systemPrompt` from `before_agent_start` makes Pi send the current prompt at the head of each request, with no section updates in the conversation. A change of the prompt then reaches `claude` only in a new process, which writes the whole conversation to the cache again and drops every earlier thought. Such an extension should write its text in `event.systemPromptOptions.sections`.
 
 ## Probes
 
@@ -43,6 +44,7 @@ Pi runs a tool only once `claude` calls it. A call that `claude` refuses, such a
 | Script | What it shows | Quota |
 | --- | --- | --- |
 | `overhead.py`, `resume.py`, `interrupt.py`, `steer.py`, `hold.py <seconds>` | what `claude` sends, on a fake API | none |
+| `system.py [package] [extension...]` | that a new process keeps the system prompt after it changed, beside other extensions, in the real Pi on a fake API | none |
 | `refused.py` | that Pi runs each call that `claude` runs, once, and no other, on a fake API | none |
 | `shape.py`, `baseline.py` | what the extension sends on Opus, also next to plain Claude Code, on a fake API | none |
 | `cache_lifetime.py`, `compaction.py` | the cost of a cache lifetime and of a compaction window on the transcripts of this machine | none |
