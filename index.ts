@@ -28,6 +28,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type Account, Limited, pick, record, type Settings } from "./accounts.ts";
 import {
 	type Block,
 	Claude,
@@ -41,6 +42,12 @@ import {
 const PROVIDER = "claude-session";
 /** A process that no turn used for this long is ended: the next turn resumes its session, cache and all. */
 const IDLE = 10 * 60_000;
+/** How long the cache of a reply lives on its account. */
+const CACHE = 5 * 60_000;
+
+/** Pi's settings of this provider, and how to tell the user of a change of account. */
+let settings = (): Settings => ({});
+let notify = (_text: string) => {};
 
 /** A place from which a session of claude can be resumed: its line `at` ends the first `length` messages of the
  * chain, whose hash is `hash`. */
@@ -63,6 +70,7 @@ interface Live {
 	hash: string;
 	/** The tool calls of its last reply, which wait for their results. */
 	pending: string[];
+	account: Account | undefined;
 	idle?: NodeJS.Timeout;
 }
 
@@ -73,6 +81,8 @@ interface Session {
 	points?: Point[];
 	/** Where the conversation of Pi stands now, for a summary of it. */
 	last?: { point: Point; spec: Spec };
+	/** The account of the last reply, which holds its cache for a while, and when the reply ended. */
+	replied?: { account: string; at: number };
 }
 
 const sessions = new Map<string, Session>();
@@ -258,6 +268,7 @@ async function send(
 	const live = session.live;
 	if (live && !live.claude.ended && live.key === key && live.hash === (hashes[live.length - 1] ?? "")) {
 		clearTimeout(live.idle);
+		spec.account = live.account;
 		const delta = messages.slice(live.length);
 		const results = delta.filter((message) => message.role === "toolResult");
 		const others = delta.filter((message) => message.role !== "toolResult");
@@ -282,6 +293,9 @@ async function send(
 		}
 	}
 	stop(session);
+	const { replied } = session;
+	const warm = replied && Date.now() - replied.at < CACHE ? replied.account : undefined;
+	spec.account = pick(settings(), spec.cwd, warm);
 	const point = (await points(id, session))
 		.filter((one) => one.length < messages.length && hashes[one.length - 1] === one.hash)
 		.sort((a, b) => b.length - a.length)[0];
@@ -295,7 +309,7 @@ async function send(
 	const claude = await Claude.start({ ...spec, resume });
 	const input = messages.slice(from).flatMap(said);
 	claude.send(input.length ? input : [{ type: "text", text: "Continue." }]);
-	return (session.live = { claude, key, length: 0, hash: "", pending: [] });
+	return (session.live = { claude, key, length: 0, hash: "", pending: [], account: spec.account });
 }
 
 /** Read one reply of claude into `output`. A reply with tool calls ends once claude called or refused each of them: Pi
@@ -339,8 +353,13 @@ async function receive(
 				if (type === "tool_result" && calls().some((call) => call.id === id) && !called.has(id))
 					refused.set(id, typeof content === "string" ? content : contentText(content));
 		}
-		if (line.type === "rate_limit_event" && line.rate_limit_info.isUsingOverage)
-			throw new Error("Claude charged this reply to usage credits instead of the plan, so Pi stopped.");
+		if (line.type === "rate_limit_event") {
+			const info = line.rate_limit_info;
+			const until = claude.account && record(claude.account, info);
+			if (until) throw new Limited(claude.account!, until);
+			if (info.isUsingOverage)
+				throw new Error("Claude charged this reply to usage credits instead of the plan, so Pi stopped.");
+		}
 		if (line.type === "result") {
 			if (line.is_error) {
 				const why = line.result || line.errors?.join("; ") || line.subtype;
@@ -488,27 +507,42 @@ function stream(model: Model<any>, context: TranscriptContext, options?: SimpleS
 		try {
 			const hashes = chain(messages);
 			const key = digest(JSON.stringify([spec.model, spec.effort, tools]));
-			// A call with no tool is a request of its own, such as a summary: it has no conversation to keep.
-			let live: Live | undefined;
-			if (tools.length) {
-				live = await send(id, session, spec, key, messages, hashes, model.id);
-				claude = live.claude;
-			} else {
-				claude = await Claude.start(spec);
-				claude.send(messages.flatMap(said));
-			}
-			options?.signal?.addEventListener("abort", abort, { once: true });
-			options?.signal?.throwIfAborted();
-			events.push({ type: "start", partial: output });
 			const results = messages.findLastIndex((message) => message.role === "toolResult") + 1;
 			const before = { length: results, hash: hashes[results - 1] ?? "", inside: true };
-			const replied = await receive(claude, model, output, events, options, async (place) => {
-				if (!live) return;
-				const point = { ...before, ...place };
-				session.last = { point, spec };
-				await keep(id, session, point);
-			});
+			let live: Live | undefined;
+			let replied: { session: string; at: string };
+			// An account that reached its limit served nothing, and the next one takes the reply.
+			for (let started = false; ; ) {
+				try {
+					// A call with no tool is a request of its own, such as a summary: it has no conversation to keep.
+					if (tools.length) {
+						live = await send(id, session, spec, key, messages, hashes, model.id);
+						claude = live.claude;
+					} else {
+						spec.account = pick(settings(), spec.cwd);
+						claude = await Claude.start(spec);
+						claude.send(messages.flatMap(said));
+					}
+					options?.signal?.addEventListener("abort", abort, { once: true });
+					options?.signal?.throwIfAborted();
+					if (!started) events.push({ type: "start", partial: output });
+					started = true;
+					replied = await receive(claude, model, output, events, options, async (place) => {
+						if (!live) return;
+						const point = { ...before, ...place };
+						session.last = { point, spec };
+						await keep(id, session, point);
+					});
+					break;
+				} catch (error) {
+					if (!(error instanceof Limited) || output.content.length || options?.signal?.aborted) throw error;
+					if (session.live?.claude === claude) stop(session);
+					else claude?.kill();
+					notify(`${error.message} Pi goes on with the next account.`);
+				}
+			}
 			if (live) {
+				if (spec.account) session.replied = { account: spec.account.name, at: Date.now() };
 				live.length = messages.length + 1;
 				live.hash = chain([output], hashes.at(-1) ?? "")[0];
 				live.pending = output.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []));
@@ -565,7 +599,9 @@ Keep each section concise. Preserve exact file paths, names and error messages, 
 async function summarize(session: Session, model: Model<any>, focus: string | undefined, signal: AbortSignal) {
 	if (!session.last) return undefined;
 	const { point, spec } = session.last;
-	const claude = await Claude.start({ ...spec, resume: point, persist: false });
+	// The account of the conversation holds its cache.
+	const account = pick(settings(), spec.cwd, spec.account?.name);
+	const claude = await Claude.start({ ...spec, resume: point, persist: false, account });
 	const abort = () => claude.kill();
 	signal.addEventListener("abort", abort, { once: true });
 	try {
@@ -582,6 +618,7 @@ async function summarize(session: Session, model: Model<any>, focus: string | un
 }
 
 export default function (pi: ExtensionAPI) {
+	settings = () => (pi.getSettings() as { "claude-session"?: Settings })["claude-session"] ?? {};
 	pi.on("session_before_compact", async (event, ctx) => {
 		const session = sessions.get(ctx.sessionManager.getSessionId());
 		if (!session || !ctx.model || ctx.model.provider !== PROVIDER) return;
@@ -600,6 +637,7 @@ export default function (pi: ExtensionAPI) {
 		return reason === undefined ? undefined : { block: true, reason };
 	});
 	pi.on("session_start", async (_event, ctx) => {
+		notify = (text) => ctx.ui.notify(text, "warning");
 		const { id, parentSession } = ctx.sessionManager.getHeader() ?? {};
 		const parent = parentSession?.match(/_([^_/]+)\.jsonl$/)?.[1];
 		if (id && parent) sessions.set(id, { ...sessions.get(id), parent });
