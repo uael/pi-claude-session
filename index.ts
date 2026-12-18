@@ -27,8 +27,8 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { type Account, Limited, pick, record, type Settings } from "./accounts.ts";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type Account, Limited, onChange, pick, record, type Settings, shares, when } from "./accounts.ts";
 import {
 	type Block,
 	Claude,
@@ -45,9 +45,25 @@ const IDLE = 10 * 60_000;
 /** How long the cache of a reply lives on its account. */
 const CACHE = 5 * 60_000;
 
-/** Pi's settings of this provider, and how to tell the user of a change of account. */
+/** Pi's settings of this provider, and the interface of the newest session of this Pi. */
 let settings = (): Settings => ({});
-let notify = (_text: string) => {};
+let ui: ExtensionContext["ui"] | undefined;
+/** The account of the last process that this Pi started. */
+let current: string | undefined;
+
+/** Show in the footer the share that each account used of its fullest window, the account of this Pi first in bold. */
+function showAccounts() {
+	if (!ui) return;
+	const { theme } = ui;
+	const text = shares()
+		.map(({ name, used, until }) => {
+			const label = name === current ? theme.bold(theme.fg("text", name)) : theme.fg("dim", name);
+			if (until) return `${label} ${theme.fg("error", "100%")}${theme.fg("dim", ` until ${when(until)}`)}`;
+			return `${label} ${theme.fg(used >= 0.85 ? "error" : used >= 0.6 ? "warning" : "success", `${Math.round(used * 100)}%`)}`;
+		})
+		.join("  ");
+	ui.setStatus(PROVIDER, text || undefined);
+}
 
 /** A place from which a session of claude can be resumed: its line `at` ends the first `length` messages of the
  * chain, whose hash is `hash`. */
@@ -523,6 +539,8 @@ function stream(model: Model<any>, context: TranscriptContext, options?: SimpleS
 						claude = await Claude.start(spec);
 						claude.send(messages.flatMap(said));
 					}
+					current = spec.account?.name;
+					showAccounts();
 					options?.signal?.addEventListener("abort", abort, { once: true });
 					options?.signal?.throwIfAborted();
 					if (!started) events.push({ type: "start", partial: output });
@@ -538,7 +556,7 @@ function stream(model: Model<any>, context: TranscriptContext, options?: SimpleS
 					if (!(error instanceof Limited) || output.content.length || options?.signal?.aborted) throw error;
 					if (session.live?.claude === claude) stop(session);
 					else claude?.kill();
-					notify(`${error.message} Pi goes on with the next account.`);
+					ui?.notify(`${error.message} Pi goes on with the next account.`, "warning");
 				}
 			}
 			if (live) {
@@ -619,6 +637,7 @@ async function summarize(session: Session, model: Model<any>, focus: string | un
 
 export default function (pi: ExtensionAPI) {
 	settings = () => (pi.getSettings() as { "claude-session"?: Settings })["claude-session"] ?? {};
+	let stopWatch: (() => void) | undefined;
 	pi.on("session_before_compact", async (event, ctx) => {
 		const session = sessions.get(ctx.sessionManager.getSessionId());
 		if (!session || !ctx.model || ctx.model.provider !== PROVIDER) return;
@@ -637,7 +656,13 @@ export default function (pi: ExtensionAPI) {
 		return reason === undefined ? undefined : { block: true, reason };
 	});
 	pi.on("session_start", async (_event, ctx) => {
-		notify = (text) => ctx.ui.notify(text, "warning");
+		ui = ctx.ui;
+		showAccounts();
+		// Other Pis learn of the limits too, and a window that resets empties.
+		stopWatch?.();
+		const watcher = onChange(showAccounts);
+		const minute = setInterval(showAccounts, 60_000);
+		stopWatch = () => (watcher.close(), clearInterval(minute));
 		const { id, parentSession } = ctx.sessionManager.getHeader() ?? {};
 		const parent = parentSession?.match(/_([^_/]+)\.jsonl$/)?.[1];
 		if (id && parent) sessions.set(id, { ...sessions.get(id), parent });
@@ -661,6 +686,9 @@ export default function (pi: ExtensionAPI) {
 		})),
 	});
 	pi.on("session_shutdown", async () => {
+		stopWatch?.();
+		stopWatch = undefined;
+		ui = undefined;
 		for (const session of sessions.values()) stop(session);
 	});
 }
