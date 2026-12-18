@@ -10,6 +10,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import type { Account } from "./accounts.ts";
 
 export type Block =
 	| { type: "text"; text: string }
@@ -36,6 +37,8 @@ export interface Spec {
 	resume?: { session: string; at?: string };
 	/** Whether claude keeps the conversation on disk, so a later process can resume it. */
 	persist: boolean;
+	/** The account that claude runs as, else the login of the machine. */
+	account?: Account;
 }
 
 /** A line of claude's output, or `call` when it calls a tool, with the `id`, `name` and `arguments` of the call. */
@@ -70,8 +73,8 @@ export async function writeSession(cwd: string, turns: Turn[]): Promise<string> 
 }
 
 /** The environment of claude: none of the variables of a Claude session that Pi may run in, and no API key, so the
- * login of the machine pays; and nothing that adds context Pi did not write. */
-function environment(): NodeJS.ProcessEnv {
+ * account or the login of the machine pays; and nothing that adds context Pi did not write. */
+function environment(account: Account | undefined): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = {};
 	for (const [name, value] of Object.entries(process.env)) {
 		if (name === "CLAUDE_CONFIG_DIR" || name === "CLAUDE_CODE_OAUTH_TOKEN") env[name] = value;
@@ -98,6 +101,7 @@ function environment(): NodeJS.ProcessEnv {
 	// Pi bounds the output of its own tools.
 	env.MAX_MCP_OUTPUT_TOKENS = "1000000";
 	env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH = "1000000";
+	if (account) env.CLAUDE_CODE_OAUTH_TOKEN = account.token;
 	return env;
 }
 
@@ -109,6 +113,8 @@ export class Claude {
 	private wake: (() => void) | undefined;
 	private stderr = "";
 	ended = false;
+	/** The name of the account that claude runs as, if not the login of the machine. */
+	account: string | undefined;
 	/** The session of claude, and the place in it of the last tool result among the lines that `next` gave. */
 	session = "";
 	took = "";
@@ -122,6 +128,7 @@ export class Claude {
 		const prompt = join(claude.folder, "system.md");
 		await writeFile(prompt, spec.system);
 		claude.tools = spec.tools;
+		claude.account = spec.account?.name;
 		const args = [
 			"-p",
 			"--input-format=stream-json",
@@ -147,7 +154,7 @@ export class Claude {
 			if (spec.resume.at) args.push("--fork-session", `--resume-session-at=${spec.resume.at}`);
 		}
 		if (!spec.persist) args.push("--no-session-persistence");
-		const child = spawn("claude", args, { cwd: spec.cwd, env: environment() });
+		const child = spawn("claude", args, { cwd: spec.cwd, env: environment(spec.account) });
 		claude.process = child;
 		child.stderr.on("data", (chunk) => (claude.stderr = (claude.stderr + chunk).slice(-4000)));
 		child.stdin.on("error", () => {}); // the exit tells why

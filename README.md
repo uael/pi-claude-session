@@ -20,6 +20,24 @@ pi --model claude-session/claude-opus-5-5
 
 Pi runs a tool only once `claude` calls it. A call that `claude` refuses, such as one of an unknown tool or with a broken input, runs nothing, and Pi shows the refusal that the model got.
 
+## Accounts
+
+With several Claude subscriptions, each `claude` process runs as one of them, and an account that reaches a limit hands its sessions to the next. `claude-accounts.json` in Pi's folder, `~/.pi/agent`, names each account and its token of `claude setup-token`:
+
+```json
+{ "personal": "sk-ant-oat01-…", "work": "sk-ant-oat01-…" }
+```
+
+Keep that file out of any repository. Without it, `claude` runs on the login of the machine.
+
+The setting `claude-session.prefer` of Pi gives the accounts to try first under a folder, in order. The longest folder that holds the working folder applies:
+
+```json
+"claude-session": { "prefer": { "~": ["personal"], "~/work": ["work"] } }
+```
+
+The other accounts follow, the least used first. A new process takes the first account that has not reached a limit, or the account of the last reply while its cache lives. When an account reaches a limit, or when its reply would be charged to usage credits, the reply moves to the next account, and every Pi of the machine leaves the account aside until the limit resets. `~/.pi/agent/claude-session/accounts` keeps what each account last told of its limits.
+
 ## What saves tokens
 
 - The cache lives for five minutes, whose writes cost 1.25 times an input token against 2 for an hour. A pause of more than five minutes writes the conversation again, unless the session compacts before it.
@@ -32,7 +50,8 @@ Pi runs a tool only once `claude` calls it. A call that `claude` refuses, such a
 ## Limits
 
 - Anthropic decides how `claude -p` counts against a plan, and may change it.
-- A reply that is charged to usage credits stops Pi with an error.
+- A reply that is charged to usage credits stops Pi with an error, once no other account is free.
+- An account changes with its own cache: the first reply on it writes the conversation again.
 - `~/.claude/projects` holds the sessions of `claude`, and `~/.pi/agent/claude-session` the places to resume them from. Without them, the next turn sends the conversation again.
 - A change of Pi's declared tools during a session writes the cache again. With `"codemode": { "mode": "only" }`, Pi declares one tool, which stays the same.
 - An extension that returns a whole `systemPrompt` from `before_agent_start` makes Pi send the current prompt at the head of each request, with no section updates in the conversation. A change of the prompt then reaches `claude` only in a new process, which writes the whole conversation to the cache again and drops every earlier thought. Such an extension should write its text in `event.systemPromptOptions.sections`.
