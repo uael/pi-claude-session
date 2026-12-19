@@ -50,6 +50,15 @@ let settings = (): Settings => ({});
 let ui: ExtensionContext["ui"] | undefined;
 let cwd = "";
 let provider: string | undefined;
+let lifetime = new AbortController();
+
+function account(spec: Spec, keep: string | undefined, signal?: AbortSignal) {
+	return pick(settings(), spec.cwd, keep, signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal, (until) => {
+		ui?.setWidget(PROVIDER, until ? [`Claude limit reached. Resuming at ${when(until)}. Esc to cancel.`] : undefined);
+		if (!until) showAccounts();
+	});
+}
+
 /** The account of the last process that this Pi started. */
 let current: string | undefined;
 
@@ -298,9 +307,8 @@ async function send(
 	model: string,
 ): Promise<Live> {
 	const live = session.live;
-	if (live && !live.claude.ended && live.key === key && live.hash === (hashes[live.length - 1] ?? "")) {
+	if (live && live.account?.token === spec.account?.token && !live.claude.ended && live.key === key && live.hash === (hashes[live.length - 1] ?? "")) {
 		clearTimeout(live.idle);
-		spec.account = live.account;
 		const delta = messages.slice(live.length);
 		const results = delta.filter((message) => message.role === "toolResult");
 		const others = delta.filter((message) => message.role !== "toolResult");
@@ -325,9 +333,6 @@ async function send(
 		}
 	}
 	stop(session);
-	const { replied } = session;
-	const warm = replied && Date.now() - replied.at < CACHE ? replied.account : undefined;
-	spec.account = pick(settings(), spec.cwd, warm);
 	const point = (await points(id, session))
 		.filter((one) => one.length < messages.length && hashes[one.length - 1] === one.hash)
 		.sort((a, b) => b.length - a.length)[0];
@@ -542,6 +547,7 @@ function stream(pi: ExtensionAPI, model: Model<any>, context: TranscriptContext,
 	void (async () => {
 		let claude: Claude | undefined;
 		const abort = () => claude?.kill();
+		options?.signal?.addEventListener("abort", abort, { once: true });
 		try {
 			const hashes = chain(messages);
 			const key = digest(JSON.stringify([spec.model, spec.effort, tools]));
@@ -552,18 +558,20 @@ function stream(pi: ExtensionAPI, model: Model<any>, context: TranscriptContext,
 			// An account that reached its limit served nothing, and the next one takes the reply.
 			for (let started = false; ; ) {
 				try {
+					const last = session.replied;
+					const warm = last && Date.now() - last.at < CACHE ? last.account : undefined;
+					spec.account = await account(spec, session.live?.account?.name ?? warm, options?.signal);
+					output.timestamp = Date.now();
 					// A call with no tool is a request of its own, such as a summary: it has no conversation to keep.
 					if (tools.length) {
 						live = await send(id, session, spec, key, messages, hashes, model.id);
 						claude = live.claude;
 					} else {
-						spec.account = pick(settings(), spec.cwd);
 						claude = await Claude.start(spec);
 						claude.send(messages.flatMap(said));
 					}
 					current = spec.account?.name;
 					showAccounts();
-					options?.signal?.addEventListener("abort", abort, { once: true });
 					options?.signal?.throwIfAborted();
 					if (!started) events.push({ type: "start", partial: output });
 					started = true;
@@ -581,7 +589,7 @@ function stream(pi: ExtensionAPI, model: Model<any>, context: TranscriptContext,
 					if (!(error instanceof Limited) || output.content.length || options?.signal?.aborted) throw error;
 					if (session.live?.claude === claude) stop(session);
 					else claude?.kill();
-					ui?.notify(`${error.message} Pi goes on with the next account.`, "warning");
+					live = undefined;
 				}
 			}
 			if (live) {
@@ -642,21 +650,25 @@ Keep each section concise. Preserve exact file paths, names and error messages, 
 async function summarize(session: Session, model: Model<any>, focus: string | undefined, signal: AbortSignal) {
 	if (!session.last) return undefined;
 	const { point, spec } = session.last;
-	// The account of the conversation holds its cache.
-	const account = pick(settings(), spec.cwd, spec.account?.name);
-	const claude = await Claude.start({ ...spec, resume: point, persist: false, account });
-	const abort = () => claude.kill();
-	signal.addEventListener("abort", abort, { once: true });
-	try {
-		signal.throwIfAborted();
-		claude.send([{ type: "text", text: focus ? `${SUMMARY}\n\nAdditional focus: ${focus}` : SUMMARY }]);
-		const output = blank(model);
-		await receive(claude, model, output, createAssistantMessageEventStream(), undefined, async () => {});
-		const summary = contentText(output.content).trim();
-		return output.stopReason === "stop" && summary ? { summary, usage: output.usage } : undefined;
-	} finally {
-		signal.removeEventListener("abort", abort);
-		claude.kill();
+	// Keep the cached branch even when an account runs out during the summary.
+	for (;;) {
+		const next = await account(spec, spec.account?.name, signal);
+		const claude = await Claude.start({ ...spec, resume: point, persist: false, account: next });
+		const abort = () => claude.kill();
+		signal.addEventListener("abort", abort, { once: true });
+		try {
+			signal.throwIfAborted();
+			claude.send([{ type: "text", text: focus ? `${SUMMARY}\n\nAdditional focus: ${focus}` : SUMMARY }]);
+			const output = blank(model);
+			await receive(claude, model, output, createAssistantMessageEventStream(), undefined, async () => {});
+			const summary = contentText(output.content).trim();
+			return output.stopReason === "stop" && summary ? { summary, usage: output.usage } : undefined;
+		} catch (error) {
+			if (!(error instanceof Limited)) throw error;
+		} finally {
+			signal.removeEventListener("abort", abort);
+			claude.kill();
+		}
 	}
 }
 
@@ -681,6 +693,7 @@ export default function (pi: ExtensionAPI) {
 		return reason === undefined ? undefined : { block: true, reason };
 	});
 	pi.on("session_start", async (_event, ctx) => {
+		lifetime = new AbortController();
 		ui = ctx.ui;
 		cwd = ctx.cwd;
 		provider = ctx.model?.provider;
@@ -718,6 +731,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", async () => {
 		stopWatch?.();
+		lifetime.abort();
 		stopWatch = undefined;
 		ui = undefined;
 		for (const session of sessions.values()) stop(session);
