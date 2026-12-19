@@ -123,7 +123,8 @@ export function record(name: string, info: Record<string, any>): number | undefi
 			.map((one) => one.resetsAt ?? 0);
 		if (info.status === "rejected") ends.push(info.resetsAt ?? 0);
 		// Without an end from claude, the account is tried again five minutes later.
-		until = Math.max(...ends, 0) || Math.ceil(now()) + 300;
+		const reset = Math.max(...ends, 0);
+		until = Number.isFinite(reset) && reset > now() ? reset : Math.ceil(now()) + 300;
 	}
 	const fresh: Use = { windows, until };
 	if (JSON.stringify(known.get(name)) !== JSON.stringify(fresh)) {
@@ -139,8 +140,8 @@ export function record(name: string, info: Record<string, any>): number | undefi
 
 /** The accounts in the order that a new process in `cwd` tries them: the free ones in the order of the settings, then
  * those at a limit, the first to reset first. */
-export function order(settings: Settings, cwd: string): Share[] {
-	const all = accounts().map((one) => share(one.name));
+export function order(settings: Settings, cwd: string, configured = accounts()): Share[] {
+	const all = configured.map((one) => share(one.name));
 	const folder = (path: string) => resolve(path.replace(/^~(?=$|\/)/, homedir()));
 	const [, first = []] =
 		Object.entries(settings.prefer ?? {})
@@ -155,15 +156,60 @@ export function order(settings: Settings, cwd: string): Share[] {
 	return [...ranked.filter((one) => !one.until), ...ranked.filter((one) => one.until).sort((a, b) => a.until! - b.until!)];
 }
 
-/** The account that a new process in `cwd` takes: `keep` while it is free, else the first in `order`. None runs on
- * the login of the machine. It fails when every account reached a limit. */
-export function pick(settings: Settings, cwd: string, keep?: string): Account | undefined {
-	const all = accounts();
-	if (!all.length) return undefined;
-	const kept = all.find((one) => one.name === keep);
-	if (kept && !share(kept.name).until) return kept;
-	const [first] = order(settings, cwd);
-	if (first && !first.until) return all.find((one) => one.name === first.name);
-	const ends = all.map((one) => `${one.name} until ${when(share(one.name).until!)}`).join(", ");
-	throw new Error(`Every Claude account reached its limit: ${ends}.`);
+/** A quota reset is not the end of a turn. Wait on this request, also for a summary. */
+export async function pick(
+	settings: Settings,
+	cwd: string,
+	keep: string | undefined,
+	signal: AbortSignal,
+	waiting: (until?: number) => void,
+): Promise<Account | undefined> {
+	function choose() {
+		signal.throwIfAborted();
+		const all = accounts();
+		if (!all.length) return undefined; // The login of the machine.
+		const ranked = order(settings, cwd, all);
+		const first = ranked.find((one) => one.name === keep && !one.until) ?? ranked[0];
+		return first.until ?? all.find((one) => one.name === first.name);
+	}
+
+	const first = choose();
+	if (typeof first !== "number") return first;
+
+	// Subscribe before checking again: another session may already have learned of a new limit.
+	let shown: number | undefined;
+	let timer: NodeJS.Timeout | undefined;
+	const watchers: ReturnType<typeof watch>[] = [];
+	let abort: (() => void) | undefined;
+	try {
+		return await new Promise<Account | undefined>((resolve, reject) => {
+			abort = () => reject(signal.reason);
+			function check() {
+				try {
+					const next = choose();
+					if (typeof next !== "number") return resolve(next);
+					if (shown !== next) {
+						shown = next;
+						waiting(next);
+					}
+					clearTimeout(timer);
+					timer = setTimeout(check, Math.min(2_147_483_647, next * 1000 - Date.now()));
+				} catch (error) {
+					reject(error);
+				}
+			}
+			watchers.push(onChange(check));
+			watchers.push(watch(getAgentDir(), (_, file) => {
+				if (!file || file === "claude-accounts.json") check();
+			}));
+			for (const watcher of watchers) watcher.on("error", reject);
+			signal.addEventListener("abort", abort, { once: true });
+			check();
+		});
+	} finally {
+		clearTimeout(timer);
+		for (const watcher of watchers) watcher.close();
+		if (abort) signal.removeEventListener("abort", abort);
+		if (shown) waiting();
+	}
 }
