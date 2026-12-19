@@ -354,6 +354,7 @@ async function receive(
 	stream: AssistantMessageEventStream,
 	options: SimpleStreamOptions | undefined,
 	heard: (place: { session: string; at: string }) => Promise<void>,
+	previous?: (usage: AssistantMessage["usage"]) => void,
 ): Promise<{ session: string; at: string }> {
 	let at = "";
 	let took = "";
@@ -406,8 +407,13 @@ async function receive(
 		await options?.onProviderStreamEvent?.(event, model);
 		if (event.type === "message_start" || event.type === "message_delta") {
 			const usage = event.message?.usage ?? event.usage;
+			// Claude can retry an empty answer. Pi uses the assistant's usage to decide when to compact.
+			// Keep the cost of earlier requests in the session, not their tokens in the current context.
+			if (event.type === "message_start" && previous && output.usage.totalTokens) {
+				previous(output.usage);
+				output.usage = blank(model).usage;
+			}
 			const into = output.usage;
-			// A reply may take several messages of claude: each gives its input once and its output as it grows.
 			if (event.type === "message_start") {
 				if (took) await heard({ session: claude.session, at: took });
 				took = "";
@@ -506,7 +512,7 @@ function blank(model: Model<any>): AssistantMessage {
 	};
 }
 
-function stream(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) {
+function stream(pi: ExtensionAPI, model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) {
 	const events = createAssistantMessageEventStream();
 	const output = blank(model);
 	const id = options?.sessionId ?? "no-session";
@@ -561,12 +567,15 @@ function stream(model: Model<any>, context: TranscriptContext, options?: SimpleS
 					options?.signal?.throwIfAborted();
 					if (!started) events.push({ type: "start", partial: output });
 					started = true;
-					replied = await receive(claude, model, output, events, options, async (place) => {
+					const heard = async (place: { session: string; at: string }) => {
 						if (!live) return;
 						const point = { ...before, ...place };
 						session.last = { point, spec };
 						await keep(id, session, point);
-					});
+					};
+					replied = await receive(claude, model, output, events, options, heard, live
+						? (usage) => pi.appendUsage({ kind: "Claude retry", provider: PROVIDER, model: model.id, usage })
+						: undefined);
 					break;
 				} catch (error) {
 					if (!(error instanceof Limited) || output.content.length || options?.signal?.aborted) throw error;
@@ -696,7 +705,7 @@ export default function (pi: ExtensionAPI) {
 		// choose its first model before it checked, and start on another provider.
 		apiKey: "claude-code-login",
 		api: PROVIDER,
-		streamSimple: stream,
+		streamSimple: stream.bind(null, pi),
 		// `promptCache` is left out, so Pi sends no request only to keep the cache warm.
 		models: getBuiltinModels("anthropic").map(({ compat: _, promptCache: __, ...model }) => ({
 			...model,

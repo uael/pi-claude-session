@@ -92,13 +92,16 @@ class Fake:
             return ["ok"], "end_turn"
         return [(body["tools"][0]["name"], {"code": f"return {i}"}) for i in range(self.calls_per_reply)], "tool_use"
 
+    def usage(self):
+        return {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+
     def _api_post(self, h, body):
         if "/v1/messages" not in h.path or "count_tokens" in h.path:
             self.other.append(h.path)
             return h.reply(404, "text/plain", b"")
         self.requests.append(body)
         said, stop = self.says(body)
-        usage = {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        usage = self.usage()
         events = [("message_start", {"message": {"id": "msg_" + uuid.uuid4().hex, "type": "message",
                    "role": "assistant", "model": body["model"], "content": [], "stop_reason": None,
                    "stop_sequence": None, "usage": usage}})]
