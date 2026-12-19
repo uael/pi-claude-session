@@ -281,10 +281,11 @@ async function keep(id: string, session: Session, point: Point) {
 	await writeFile(file(id), JSON.stringify(kept));
 }
 
-function stop(session: Session) {
-	clearTimeout(session.live?.idle);
-	session.live?.claude.kill();
+function stop(session: Session, wait?: AbortSignal) {
+	const live = session.live;
 	session.live = undefined;
+	clearTimeout(live?.idle);
+	return live?.claude.kill(wait);
 }
 
 function result(message: Extract<Message, { role: "toolResult" }>, extra: Block[]): ToolResult {
@@ -650,6 +651,8 @@ Keep each section concise. Preserve exact file paths, names and error messages, 
 async function summarize(session: Session, model: Model<any>, focus: string | undefined, signal: AbortSignal) {
 	if (!session.last) return undefined;
 	const { point, spec } = session.last;
+	// A tool result can still be buffered. Let the writer flush it before the branch reads the session.
+	await stop(session, AbortSignal.any([signal, AbortSignal.timeout(5_000)]));
 	// Keep the cached branch even when an account runs out during the summary.
 	for (;;) {
 		const next = await account(spec, spec.account?.name, signal);
