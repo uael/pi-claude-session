@@ -63,6 +63,7 @@ The other accounts follow, the least used first. A new process takes the first a
 | Script | What it shows | Quota |
 | --- | --- | --- |
 | `overhead.py`, `resume.py`, `interrupt.py`, `steer.py`, `hold.py <seconds>` | what `claude` sends, on a fake API | none |
+| `context.py` | that a retry counts towards session usage but does not cause early compaction, on a fake API | none |
 | `system.py [package] [extension...]` | that a new process keeps the system prompt after it changed, beside other extensions, in the real Pi on a fake API | none |
 | `refused.py` | that Pi runs each call that `claude` runs, once, and no other, on a fake API | none |
 | `shape.py`, `baseline.py` | what the extension sends on Opus, also next to plain Claude Code, on a fake API | none |
