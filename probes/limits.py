@@ -36,7 +36,7 @@ def run(mode):
         # The CLI can also report the limit after Pi already selected an account.
         rejected = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1}}
         reject = f"if test -f reject; then mv reject rejected; echo '{json.dumps(rejected)}'; exit; fi\n"
-        wrapper.write_text(f'#!/bin/sh\n{reject}unset CLAUDE_CODE_OAUTH_TOKEN\nANTHROPIC_BASE_URL={api.api} ANTHROPIC_API_KEY={uuid.uuid4().hex} exec "{shutil.which("claude")}" "$@"\n')
+        wrapper.write_text(f'#!/bin/sh\n{reject}echo $$ >> pids\nunset CLAUDE_CODE_OAUTH_TOKEN\nANTHROPIC_BASE_URL={api.api} ANTHROPIC_API_KEY={uuid.uuid4().hex} exec "{shutil.which("claude")}" "$@"\n')
         wrapper.chmod(0o700)
         env = {"HOME": work, "USER": os.environ["USER"], "PATH": work + os.pathsep + os.environ["PATH"],
                "PI_OFFLINE": "1", "PI_CODING_AGENT_DIR": str(agent), "TERM": "xterm"}
@@ -91,12 +91,19 @@ def run(mode):
                 if event["type"] == "agent_settled":
                     if mode != "summary":
                         break
+                    # A branch must read the last turn from disk. The writer flushes it on exit.
+                    writer = int((root / "pids").read_text().splitlines()[0])
+                    os.kill(writer, 0)
                     mark("two", time.time() + 3600)
                     (root / "reject").touch()
                     tell(type="compact")
                 if event.get("command") == "compact":
                     assert event["success"] and (root / "rejected").exists()
-                    break
+                    try:
+                        os.kill(writer, 0)
+                    except ProcessLookupError:
+                        break
+                    raise AssertionError("The original Claude process survived compaction")
             else:
                 raise RuntimeError("Pi exited before the request finished")
         finally:

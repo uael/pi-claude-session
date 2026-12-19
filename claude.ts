@@ -6,6 +6,7 @@
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -225,9 +226,11 @@ export class Claude {
 		this.calls.delete(callId);
 	}
 
-	kill() {
+	kill(wait?: AbortSignal) {
+		if (this.ended) return;
 		this.ended = true;
 		this.process.kill("SIGTERM");
+		if (wait) return once(this.process, "close", { signal: wait });
 	}
 
 	/** Answer a request of claude to the MCP server of Pi's tools. */
